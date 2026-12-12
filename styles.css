@@ -222,6 +222,8 @@ div.pos{color:var(--ink)}
 }
 #slHeld{padding:14px 16px}
 #slHeld h4{margin:0 0 10px;padding:0;border:0;font:500 12px var(--mono);letter-spacing:.08em;color:#4a3a8a}
+.held-toggle{margin-bottom:10px}
+.held-count{display:inline-grid;place-items:center;min-width:22px;height:22px;margin-left:6px;border-radius:99px;background:var(--line);font-size:12px}
 .held{display:flex;gap:10px;flex-wrap:wrap}
 .hld{display:flex;align-items:center;gap:14px;justify-content:space-between;border:1px solid var(--line);border-left:3px solid var(--pink);border-radius:4px;padding:8px 12px;background:#fafbff}
 .hld small{display:block;color:var(--mute);font-size:12px}

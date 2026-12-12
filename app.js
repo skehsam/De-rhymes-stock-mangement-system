@@ -81,7 +81,7 @@ onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!
   stopInventorySync();stopSalesListeners();
   catalogDataReady=false;
   P=[];PA=[];B=[];ALLB=[];C=[];SH=[];
-  heldSalesUnsub?.();heldSalesUnsub=null;heldSales=[];heldSalesLoading=!!u;heldSalesError="";renderHeldSales();
+  heldSalesUnsub?.();heldSalesUnsub=null;heldSales=[];heldSalesLoading=!!u;heldSalesError="";heldSalesOpen=false;renderHeldSales();
   if(u){$("meName").textContent=u.email;
     try{const r=await getDoc(doc(db,"users",u.uid)),d=r.exists()?r.data():{};
       if(d.active===false){$("loginErr").textContent="This account has been deactivated.";await signOut(auth);return}
@@ -89,10 +89,11 @@ onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!
       document.body.classList.toggle("staff",!isAdmin());
       document.body.classList.toggle("nosa",!isSuper());
       document.body.classList.toggle("super",isSuper());
+      startHeldSalesSync(u.uid);
       const inventoryReady=startInventorySync();
       await Promise.all([load(),rcLoad(),inventoryReady]);
       if(auth.currentUser?.uid!==u.uid)return;
-      startHeldSalesSync(u.uid);show("dashboard")}
+      show("dashboard")}
     catch(e){console.error(e);toast("Could not load data. Check your Firebase rules and config.",true)}}});
 
 // ---- helpers: packs, categories, expiry windows
@@ -969,18 +970,23 @@ $("tx_p").onchange=()=>{txToggle();txLoad()};
 $("tx_r").onchange=txDraw;$("tx_q").oninput=txDraw;$("tx_csv").onclick=txExport;
 // ---- sales: cart, manual price, discount, atomic stock deduction, receipts
 let CART=[],saving=false;
+let heldSalesOpen=false;
 function renderHeldSales(){
-  const box=$("slHeld");if(!box)return;
-  if(!user){box.hidden=true;box.innerHTML="";return}
-  if(heldSalesError){box.hidden=false;box.innerHTML=`<h4>HELD SALES</h4><p class="err">${esc(heldSalesError)}</p>`;return}
-  if(heldSalesLoading){box.hidden=false;box.innerHTML='<h4>HELD SALES</h4><p class="hint">Syncing held sales for this account…</p>';return}
-  if(!heldSales.length){box.hidden=true;box.innerHTML="";return}
-  box.hidden=false;
+  const box=$("slHeld"),toggle=$("slHeldToggle"),count=$("slHeldCount");if(!box||!toggle||!count)return;
+  toggle.hidden=!user;count.textContent=String(heldSales.length);
+  toggle.setAttribute("aria-expanded",String(!!user&&heldSalesOpen));
+  box.hidden=!user||!heldSalesOpen;
+  if(!user){box.innerHTML="";return}
+  if(!heldSalesOpen)return;
+  if(heldSalesError){box.innerHTML=`<h4>HELD SALES — THIS ACCOUNT</h4><p class="err">${esc(heldSalesError)}</p>`;return}
+  if(heldSalesLoading){box.innerHTML='<h4>HELD SALES — THIS ACCOUNT</h4><p class="hint">Syncing held sales for this account…</p>';return}
+  if(!heldSales.length){box.innerHTML='<h4>HELD SALES — THIS ACCOUNT</h4><p class="empty">No held sales yet.</p>';return}
   box.innerHTML=`<h4>HELD SALES — THIS ACCOUNT</h4><div class="held">${heldSales.map(h=>{
     const itemCount=(h.items||[]).reduce((sum,item)=>sum+(Number(item.q)||0),0),date=h.createdAt?.toDate?.()||new Date(h.createdMs||Date.now());
     return`<div class="hld"><span><b>${esc(h.customer||"Sale in progress")}</b><small>${itemCount} item${itemCount===1?"":"s"} · ${naira(h.total||0)} · ${esc(h.shopName||"No shop")} · ${esc(date.toLocaleString())}</small></span><span class="row"><button type="button" class="btn sm" data-held-resume="${esc(h.id)}">Resume</button><button type="button" class="btn ghost sm" data-held-delete="${esc(h.id)}" aria-label="Delete held sale">×</button></span></div>`
   }).join("")}</div>`
 }
+ $("slHeldToggle").onclick=()=>{heldSalesOpen=!heldSalesOpen;renderHeldSales()};
 function startHeldSalesSync(uid){
   heldSalesUnsub?.();heldSales=[];heldSalesLoading=true;heldSalesError="";renderHeldSales();
   heldSalesUnsub=onSnapshot(query(collection(db,"heldSales"),where("ownerUid","==",uid)),snapshot=>{
