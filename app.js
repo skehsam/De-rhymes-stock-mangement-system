@@ -1,6 +1,6 @@
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,signOut,createUserWithEmailAndPassword,sendPasswordResetEmail} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,writeBatch,waitForPendingWrites,collection,doc,getDoc,getDocs,query,where,orderBy,limit,runTransaction,serverTimestamp,increment,Timestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,writeBatch,waitForPendingWrites,collection,doc,getDoc,getDocs,query,where,orderBy,limit,onSnapshot,runTransaction,serverTimestamp,increment,Timestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {firebaseConfig} from "./firebase-config.js";
 
 const app=initializeApp(firebaseConfig),auth=getAuth(app),db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
@@ -13,18 +13,27 @@ const num=id=>parseFloat($(id).value)||0;
 const r6=n=>Math.round(n*1e6)/1e6;
 // device time, so an offline sale keeps the time it was really made (serverTimestamp would use the sync time)
 const nowTs=()=>Timestamp.now();
-// Offline-safe transaction. Online: a normal Firestore transaction. Offline: reads come from the device cache,
-// writes are queued in a batch and sent automatically when the connection returns.
+// Online changes use a transaction. Offline batches stay pending until Firestore acknowledges them.
 async function runTx(fn){
-  if(navigator.onLine){try{return await runTransaction(db,fn)}catch(e){if(e?.code!=="unavailable")throw e}}
+  if(navigator.onLine)return runTransaction(db,fn);
   const wb=writeBatch(db),t={get:r=>getDoc(r),set:(r,d)=>(wb.set(r,d),t),update:(r,d)=>(wb.update(r,d),t),delete:r=>(wb.delete(r),t)};
   const out=await fn(t);
-  wb.commit().catch(e=>{console.error(e);toast("An offline change was NOT saved: "+(e.message||e.code),true);
-    alert("WARNING: an offline change was NOT saved on the server ("+(e.code||e.message)+").\n\nThe last sale or stock change made while offline is lost. Please check Sales > Receipts and enter it again.")});
-  netUi();return out}
+  netUi(true);
+  try{await wb.commit();return out}
+  finally{netUi()}}
 if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
-let P=[],PA=[],B=[],C=[],cur=null,user=null,role="staff",sort={k:"name",d:1},pf="all";
+let P=[],PA=[],B=[],ALLB=[],C=[],cur=null,user=null,role="staff",sort={k:"name",d:1},pf="all";
+let dashRev=0;
 let SH=[],shop=localStorage.getItem("dr_shop")||"",ACC={all:true,shops:[]};
+let heldSales=[],heldSalesUnsub=null,heldSalesLoading=false,heldSalesError="";
+let inventoryUnsubs=[],inventoryLive=false,inventoryReadyCancel=null,catalogDataReady=false;
+let SV={rv:{el:"slRv",rows:[],shown:[],req:0,built:0,unsub:null},sr:{el:"slSr",rows:[],shown:[],req:0,built:0,unsub:null,rfUnsub:null,rf:[]}};
+function stopSalesListeners(){
+  Object.values(SV).forEach(s=>{
+    s.unsub?.();s.unsub=null;s.rfUnsub?.();s.rfUnsub=null;
+    s.req++;s.built=0;s.rows=[];s.shown=[];s.rf=[]
+  })
+}
 const shopIdsOf=c=>Array.isArray(c?.shopIds)?c.shopIds:(c?.shopId?[c.shopId]:[]);
 const inShop=(c,id)=>shopIdsOf(c).includes(id);
 const isAdmin=()=>["admin","superadmin"].includes(role);
@@ -44,7 +53,21 @@ document.addEventListener("click",async e=>{const b=e.target.closest(".cpy");if(
   catch{const t=document.createElement("textarea");t.value=v;t.style.cssText="position:fixed;opacity:0";document.body.append(t);t.select();try{document.execCommand("copy")}catch{}t.remove()}
   b.textContent="Copied";b.classList.add("done");toast("Copied "+naira(Number(v)));
   setTimeout(()=>{b.textContent="Copy";b.classList.remove("done")},1500)});
-async function guard(btn,fn){btn.disabled=true;try{await fn()}catch(e){console.error(e);toast(e.message||"Something went wrong. Nothing was saved.",true)}finally{btn.disabled=false}}
+async function guard(btn,fn){btn.disabled=true;try{await fn()}catch(e){console.error(e);toast((e.message||"Something went wrong. Nothing was saved.")+(e.code?` (${e.code})`:""),true)}finally{btn.disabled=false}}
+function applyTheme(theme,persist=false){
+  const dark=theme==="dark";
+  document.documentElement.dataset.theme=dark?"dark":"light";
+  const button=$("themeToggle");
+  if(button){button.textContent=dark?"☀ Light mode":"◐ Dark mode";button.setAttribute("aria-label",`Switch to ${dark?"light":"dark"} mode`)}
+  const meta=document.querySelector('meta[name="theme-color"]');
+  if(meta)meta.content=dark?"#0b1120":"#f5f7fb";
+  if(persist){
+    try{localStorage.setItem("dr_theme",dark?"dark":"light")}
+    catch(e){toast("Theme changed, but this browser could not save your preference.",true)}
+  }
+}
+applyTheme(document.documentElement.dataset.theme);
+$("themeToggle").onclick=()=>applyTheme(document.documentElement.dataset.theme==="dark"?"light":"dark",true);
 
 // ---- auth
 $("loginForm").onsubmit=async e=>{e.preventDefault();$("loginErr").textContent="";
@@ -55,6 +78,10 @@ $("loginForm").onsubmit=async e=>{e.preventDefault();$("loginErr").textContent="
 $("logout").onclick=()=>signOut(auth);
 $("showPw").onclick=()=>{const i=$("password"),s=i.type==="password";i.type=s?"text":"password";$("showPw").textContent=s?"Hide":"Show"};
 onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!u;
+  stopInventorySync();stopSalesListeners();
+  catalogDataReady=false;
+  P=[];PA=[];B=[];ALLB=[];C=[];SH=[];
+  heldSalesUnsub?.();heldSalesUnsub=null;heldSales=[];heldSalesLoading=!!u;heldSalesError="";renderHeldSales();
   if(u){$("meName").textContent=u.email;
     try{const r=await getDoc(doc(db,"users",u.uid)),d=r.exists()?r.data():{};
       if(d.active===false){$("loginErr").textContent="This account has been deactivated.";await signOut(auth);return}
@@ -62,7 +89,10 @@ onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!
       document.body.classList.toggle("staff",!isAdmin());
       document.body.classList.toggle("nosa",!isSuper());
       document.body.classList.toggle("super",isSuper());
-      await Promise.all([load(),rcLoad()]);show("dashboard")}
+      const inventoryReady=startInventorySync();
+      await Promise.all([load(),rcLoad(),inventoryReady]);
+      if(auth.currentUser?.uid!==u.uid)return;
+      startHeldSalesSync(u.uid);show("dashboard")}
     catch(e){console.error(e);toast("Could not load data. Check your Firebase rules and config.",true)}}});
 
 // ---- helpers: packs, categories, expiry windows
@@ -89,21 +119,73 @@ function ruleMarkup(cat,cost){if(!cat)return null;
   return d.retail==null&&d.wholesale==null?null:d}
 
 // ---- data
-async function load(){
-  const [p,b,c,s]=await Promise.all([getDocs(collection(db,"products")),getDocs(collection(db,"batches")),getDocs(collection(db,"categories")),getDocs(collection(db,"shops"))]);
-  SH=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+function applyInventoryData(){
+  if(!catalogDataReady)return;
   const okShops=allowedShops();
   if(shop&&!okShops.some(x=>x.id===shop)){shop="";localStorage.removeItem("dr_shop")}
   if(!isAdmin()&&!shop&&okShops.length){shop=okShops[0].id;localStorage.setItem("dr_shop",shop)}
   const noAccess=!isAdmin()&&SH.length>0&&!shop;
-  if(noAccess)toast("No shop has been assigned to your account. Ask the superadmin.",true);
-  C=c.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
-  PA=p.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);
   const names=new Set(C.filter(x=>!shop||inShop(x,shop)).map(x=>x.name));
-  P=noAccess?[]:PA.filter(x=>!shop||names.has(x.category));
+  P=noAccess?[]:PA.filter(x=>!shop||names.has(x.category)||!x.category);
   const ids=new Set(P.map(x=>x.id));
-  B=b.docs.map(d=>({id:d.id,...d.data()})).filter(x=>ids.has(x.productId));
+  B=ALLB.filter(x=>ids.has(x.productId));
   shopUi();fillCats($("p_category").value);badges();
+  refreshStockViews()
+}
+async function load(){
+  let p,b,c,s;
+  if(inventoryLive)[c,s]=await Promise.all([getDocs(collection(db,"categories")),getDocs(collection(db,"shops"))]);
+  else[p,b,c,s]=await Promise.all([getDocs(collection(db,"products")),getDocs(collection(db,"batches")),getDocs(collection(db,"categories")),getDocs(collection(db,"shops"))]);
+  SH=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  C=c.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  if(p)PA=p.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);
+  if(b)ALLB=b.docs.map(d=>({id:d.id,...d.data()}));
+  catalogDataReady=true;
+  applyInventoryData();
+  if(!isAdmin()&&SH.length&&!shop)toast("No shop has been assigned to your account. Ask the superadmin.",true)
+}
+function stopInventorySync(){
+  inventoryUnsubs.forEach(unsub=>unsub());inventoryUnsubs=[];inventoryLive=false;
+  const cancel=inventoryReadyCancel;inventoryReadyCancel=null;cancel?.()
+}
+function startInventorySync(){
+  stopInventorySync();
+  inventoryLive=true;
+  const readySeen={products:false,batches:false};let settled=false,resolveReady,rejectReady;
+  const ready=new Promise((resolve,reject)=>{resolveReady=resolve;rejectReady=reject});
+  inventoryReadyCancel=()=>{if(!settled){settled=true;resolveReady()}};
+  const markReady=key=>{
+    if(readySeen[key])return;
+    readySeen[key]=true;
+    if(readySeen.products&&readySeen.batches&&!settled){settled=true;inventoryReadyCancel=null;resolveReady()}
+  };
+  const fail=(label,error)=>{
+    inventoryLive=false;console.error(error);toast(`Live ${label} updates failed. Refresh to see the latest stock.`,true);
+    if(!settled){settled=true;inventoryReadyCancel=null;rejectReady(error)}
+  };
+  inventoryUnsubs=[
+    onSnapshot(collection(db,"products"),snapshot=>{
+      PA=snapshot.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);applyInventoryData();markReady()
+    },error=>fail("product",error)),
+    onSnapshot(collection(db,"batches"),snapshot=>{
+      ALLB=snapshot.docs.map(d=>({id:d.id,...d.data()}));applyInventoryData();markReady()
+    },error=>fail("batch",error))
+  ]
+  return ready
+}
+function refreshStockViews(){
+  const active=document.querySelector("main>section.on")?.id;
+  if(active==="dashboard")dash().catch(e=>console.error(e));
+  else if(active==="products")prodTable();
+  else if(active==="product")prodDetail().catch(e=>console.error(e));
+  else if(active==="expiry")expiry();
+  else if(active==="sales"){
+    slListDraw();
+    const p=prodOf($("sl_p").value);
+    if(p){$("sl_card").innerHTML=`<b>${esc(p.name)}</b><small>${esc(p.sku)} · ${esc(p.category)} · ${p.stock} ${esc(p.unit)} in stock</small>`;slHint()}
+  }else if(active==="stockin"){
+    const p=prodOf($("in_p").value);if(p)$("in_i").textContent=`In stock: ${p.stock} ${p.unit}`
+  }else if(active==="stockout"&&$("out_p").value)outHint()
 }
 function badges(){
   const n=P.filter(p=>isOut(p)||isLow(p)).length,e=live(B).filter(b=>b.expiry&&daysTo(b)<=batchWindow(b)).length;
@@ -170,6 +252,7 @@ document.querySelectorAll("#inMode button").forEach(b=>b.onclick=()=>setMode(b.d
 const DAYS=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 const chart=s=>{const mx=Math.max(1,...s.flat());return `<div class="chart">${DAYS.map((d,i)=>`<div class="col"><div class="bars">${s.map((a,k)=>`<i class="c${k}" style="height:${Math.max(a[i]/mx*100,1.2)}%" title="${a[i]}"></i>`).join("")}</div><small>${d}</small></div>`).join("")}</div>`};
 async function dash(){
+  const rev=++dashRev;
   const low=P.filter(isLow),out=P.filter(isOut);
   const lb=live(B).filter(b=>b.expiry),exp=lb.filter(b=>daysTo(b)<0),soon=lb.filter(b=>daysTo(b)>=0&&daysTo(b)<=batchWindow(b));
   const cost=P.reduce((s,p)=>s+p.stock*p.cost,0),retail=P.reduce((s,p)=>s+p.stock*p.price,0),units=P.reduce((s,p)=>s+p.stock,0);
@@ -178,6 +261,7 @@ async function dash(){
   const cats=Object.entries(cat).sort((a,b)=>b[1]-a[1]),cmax=Math.max(1,...cats.map(c=>c[1]));
   const ws=new Date();ws.setHours(0,0,0,0);ws.setDate(ws.getDate()-ws.getDay());
   const m=await getDocs(query(collection(db,"movements"),where("at",">=",Timestamp.fromDate(ws)),orderBy("at","desc")));
+  if(rev!==dashRev)return;
   const mv=m.docs.map(d=>d.data()).filter(x=>!shop||prodOf(x.productId));
   const inn=Array(7).fill(0),outq=Array(7).fill(0);
   mv.forEach(x=>{const t=x.at?.toDate();if(!t||t<ws)return;if(x.qty>0)inn[t.getDay()]+=x.qty;else outq[t.getDay()]-=x.qty});
@@ -316,6 +400,14 @@ function readPacks(strict=true){
     const pr=r.querySelector(".pk_p").value,wh=r.querySelector(".pk_w").value;
     if((pr!==""&&!(parseFloat(pr)>=0))||(wh!==""&&!(parseFloat(wh)>=0))){if(strict)throw new Error("Pack prices cannot be negative.");return null}
     return{name:n,qty:q,...(pr!==""?{price:parseFloat(pr)}:{}),...(wh!==""?{wholesale:parseFloat(wh)}:{})}}).filter(Boolean)}
+function readDiscount(typeId,valueId,label){
+  const type=$(typeId).value,raw=$(valueId).value;
+  if(!type){if(raw!=="")throw new Error(`Choose a discount type for the ${label}, or clear its value.`);return{discountType:"",discountValue:null}}
+  const value=Number(raw);
+  if(raw===""||!Number.isFinite(value)||value<0)throw new Error(`Enter a valid ${label} discount value.`);
+  if(type==="percent"&&value>100)throw new Error(`${label} percentage discount cannot be more than 100%.`);
+  return{discountType:type,discountValue:value}
+}
 function refreshNs(){const keep=$("ns_u").value;
   const ps=[{name:$("p_unit").value.trim()||"Base unit",qty:1},...readPacks(false)];
   $("ns_u").innerHTML=ps.map((x,i)=>`<option value="${i}">${esc(x.name)}${x.qty>1?` (${x.qty})`:""}</option>`).join("");
@@ -331,6 +423,7 @@ async function edit(id){await go("stockin");setMode("new");const p=P.find(x=>x.i
   $("pForm").reset();$("packRows").innerHTML="";setEdit(true);$("p_id").value=id;
   fillCats(p.category,p.category);
   for(const k in F)$(F[k]).value=p[k]??"";
+  $("p_discountType").value=p.discountType||"";$("p_discountValue").value=p.discountValue??"";
   $("p_cost").value=p.cost??"";$("p_price").value=p.price||"";$("p_wprice").value=p.wholesalePrice||"";
   packsOf(p).slice(1).forEach(x=>addPackRow(x.name,x.qty,x.price??"",x.wholesale??""));refreshNs();scrollTo(0,0)}
 $("pReset").onclick=()=>{$("pForm").reset();$("packRows").innerHTML="";$("p_id").value="";setEdit(false);fillCats("");refreshNs()};
@@ -350,6 +443,7 @@ $("pForm").onsubmit=e=>{e.preventDefault();guard($("pSave"),async()=>{
   const rp=$("p_price").value,wp=$("p_wprice").value;
   d.price=rp===""?0:parseFloat(rp);if(wp!=="")d.wholesalePrice=parseFloat(wp);
   if(!(d.price>=0)||(wp!==""&&!(d.wholesalePrice>=0)))throw new Error("Prices cannot be negative.");
+  Object.assign(d,readDiscount("p_discountType","p_discountValue","product"));
   if(id){d.cost=parseFloat($("p_cost").value)||0;
     await runTx(async t=>{t.update(doc(db,"products",id),{...d,updatedAt:serverTimestamp()});
       if(old&&(old.price||0)!==d.price)t.set(doc(collection(db,"priceChanges")),{productId:id,oldPrice:old.price||0,newPrice:d.price,by:user.email,at:nowTs()})});
@@ -395,8 +489,283 @@ function picker(sid,hid,rid,iid,onPick,onClear){
   s.form.addEventListener("reset",()=>setTimeout(clear));
 }
 packSel("in_u",null);packSel("out_u",null);
-picker("in_s","in_p","in_res","in_i",p=>packSel("in_u",p),()=>packSel("in_u",null));
+picker("in_s","in_p","in_res","in_i",p=>{packSel("in_u",p);$("inImportBarcode").value=""},()=>{packSel("in_u",null);$("inImportBarcode").value=""});
 picker("out_s","out_p","out_res","out_i",p=>packSel("out_u",p),()=>packSel("out_u",null));
+
+let importedStockRows=[],importedStockColumns=[],selectedImportColumns=new Set();
+function renderStockImport(){
+  const box=$("inImportRows");
+  const cols=$("inImportColumns");
+  cols.innerHTML=importedStockColumns.map(c=>`<div class="import-col"><label><input type="checkbox" data-import-column="${c.index}" ${selectedImportColumns.has(c.index)?"checked":""} ${c.target==="barcode"?"disabled":""}><span>${esc(c.label)}</span>${c.target?`<small>→ ${esc(c.targetLabel)}</small>`:"<small>not mapped</small>"}</label></div>`).join("");
+  $("inImportSearchLabel").hidden=!importedStockRows.length;
+  $("inImportBatch").hidden=!importedStockRows.length;
+  const category=$("inImportCategory"),keep=category.value;
+  category.innerHTML=`<option value="">No category</option>`+[...$("p_category").options].filter(o=>o.value).map(o=>`<option value="${esc(o.value)}">${esc(o.textContent)}</option>`).join("");
+  if(keep&&[...category.options].some(o=>o.value===keep))category.value=keep;
+  if(!importedStockRows.length){box.innerHTML="";return}
+  const query=$("inImportSearch").value.trim().toLowerCase();
+  const visible=importedStockRows.map((r,i)=>({...r,index:i})).filter(r=>!query||r.values.some(v=>String(v??"").toLowerCase().includes(query)));
+  const packCols=importedStockColumns.filter(c=>c.target.startsWith("pack:")&&selectedImportColumns.has(c.index));
+  box.innerHTML=`<table><thead><tr><th>Add / replace</th><th>Item</th><th>Barcode</th><th>Opening qty</th><th>Unit cost</th>${packCols.map(c=>`<th>${esc(c.label)} / units per pack (optional)</th>`).join("")}<th>Status</th><th></th></tr></thead><tbody>${visible.slice(0,200).map(r=>{
+    const matches=importedProductMatches(r),exists=matches.length===1?matches[0]:null,ambiguous=matches.length>1;
+    return`<tr><td><input type="checkbox" data-import-select="${r.index}" ${r.selected?"checked":""} ${r.error||ambiguous?"disabled":""}></td><td>${esc(r.item)}</td><td>${esc(r.barcode||"—")}</td><td>${exists?"Kept":`<input type="number" min="0" step="any" data-import-qty="${r.index}" value="${esc(r.batchQty)}" aria-label="Opening quantity for ${esc(r.item)}">`}</td><td><input type="number" min="0" step="0.01" data-import-cost="${r.index}" value="${esc(r.batchCost)}" aria-label="Unit cost for ${esc(r.item)}"></td>${packCols.map(c=>`<td>${esc(r.values[c.index]??"—")}<input type="number" min="0" step="any" data-import-pack-row="${r.index}" data-import-pack-col="${c.index}" value="${esc(r.packQuantities?.[c.index]??"")}" placeholder="Optional; blank skips pack"></td>`).join("")}<td>${esc(r.error||(ambiguous?"Multiple matches — resolve before replacing":exists?"Existing — details will be replaced; stock kept":"Ready"))}</td><td>${r.error||ambiguous?"":`<button type="button" class="btn ghost sm" data-import-row="${r.index}">Use</button>`}</td></tr>`
+  }).join("")}</tbody></table>
+    <small class="hint">Showing ${Math.min(visible.length,200)} of ${visible.length} matching rows (${importedStockRows.length} total). Search to narrow the list.</small>`
+  $("inImportSelectionCount").textContent=`${importedStockRows.filter(r=>r.selected).length} selected. Add all selected products at once.`;
+}
+const importHeaderKey=s=>String(s??"").toLowerCase().replace(/[^a-z0-9]/g,"");
+function importColumnTarget(header){
+  const k=importHeaderKey(header);
+  if(["item","items","product","products","name","itemname","productname"].includes(k))return["name","Product name"];
+  if(k==="barcode"||k==="barcodes")return["barcode","Barcode"];
+  if(k==="sku"||k==="itemcode"||k==="productcode")return["sku","SKU"];
+  if(k==="category"||k==="productcategory")return["category","Category"];
+  if(k==="supplier"||k==="vendor")return["supplier","Supplier"];
+  if(["unit","baseunit","smallestunit"].includes(k))return["unit","Base unit"];
+  if(k.includes("wholesale"))return["wholesale","Wholesale price"];
+  if(k.includes("retail"))return["retail","Retail price"];
+  if(["stock","quantity","qty","openingstock"].includes(k))return["stock","Opening stock quantity"];
+  if(/^(package|pack)\d*price$/.test(k))return["pack:"+k.replace(/price$/,""),"Pack selling price"];
+  if(["cost","costprice","unitcost","packprice","packcost","purchaseprice","priceperpack"].includes(k))return["cost","Purchase cost"];
+  return null;
+}
+function parseStockImportRows(rows){
+  if(!rows.length)throw new Error("The selected file has no rows.");
+  const headerRow=rows.slice(0,30).findIndex(row=>{
+    const keys=(row||[]).map(importHeaderKey);
+    return keys.some(k=>["item","items","product","products","itemname","productname","name"].includes(k))&&
+      keys.some(k=>k==="barcode"||k.includes("price")||k==="stock");
+  });
+  if(headerRow<0)throw new Error("Could not find a header row with an item name and barcode, price or stock column.");
+  importedStockColumns=(rows[headerRow]||[]).map((v,index)=>{
+    const label=String(v??"").trim()||`Column ${index+1}`,target=importColumnTarget(label);
+    return{index,label,target:target?.[0]||"",targetLabel:target?.[1]||""}
+  });
+  selectedImportColumns=new Set(importedStockColumns.filter(c=>c.target).map(c=>c.index));
+  const nameCol=importedStockColumns.find(c=>c.target==="name");
+  const barcodeCol=importedStockColumns.find(c=>c.target==="barcode");
+  const stockCol=importedStockColumns.find(c=>c.target==="stock");
+  const costCol=importedStockColumns.find(c=>c.target==="cost");
+  if(!nameCol)throw new Error("The header row must contain an Item or Product column.");
+  return rows.slice(headerRow+1).map((values,i)=>{
+    const item=String(values?.[nameCol.index]??"").trim();
+    const barcode=barcodeCol?String(values?.[barcodeCol.index]??"").trim():"";
+    if(!(values||[]).some(v=>String(v??"").trim()))return null;
+    const qty=stockCol&&selectedImportColumns.has(stockCol.index)?importedNumber(values?.[stockCol.index]):null;
+    const cost=costCol&&selectedImportColumns.has(costCol.index)?importedNumber(values?.[costCol.index]):null;
+    return{item,barcode,values:values||[],sourceRow:headerRow+i+2,batchQty:qty!==null&&qty>=0?qty:0,batchCost:cost!==null&&cost>=0?cost:"",packQuantities:{},selected:false,error:item?"":`Row ${headerRow+i+2}: missing item`}
+  }).filter(Boolean);
+}
+let xlsxLoad;
+function loadXlsx(){
+  if(window.XLSX)return Promise.resolve(window.XLSX);
+  if(!xlsxLoad)xlsxLoad=new Promise((resolve,reject)=>{
+    const script=document.createElement("script");script.src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js";
+    script.onload=()=>window.XLSX?resolve(window.XLSX):(xlsxLoad=null,reject(new Error("Excel reader did not load.")));
+    script.onerror=()=>{xlsxLoad=null;reject(new Error("Could not load the Excel reader. Check your internet connection and try again."))};
+    document.head.append(script);
+  });
+  return xlsxLoad
+}
+$("inImportFile").addEventListener("change",async()=>{
+  const file=$("inImportFile").files[0];if(!file)return;
+  $("inImportStatus").textContent="Reading file…";
+  try{
+    const XLSX=await loadXlsx(),workbook=XLSX.read(await file.arrayBuffer(),{type:"array"});
+    const sheet=workbook.Sheets[workbook.SheetNames[0]];
+    if(!sheet)throw new Error("The selected workbook has no worksheets.");
+    importedStockRows=parseStockImportRows(XLSX.utils.sheet_to_json(sheet,{header:1,raw:false,defval:""}));
+    if(!importedStockRows.some(r=>!r.error))throw new Error("No usable rows found. Include item and pack price columns.");
+    renderStockImport();
+    $("inImportStatus").textContent=`Loaded ${importedStockRows.length} row${importedStockRows.length===1?"":"s"} and found ${importedStockColumns.length} columns. Select columns, then select rows or use Select all valid products to process the list together.`;
+  }catch(err){
+    importedStockRows=[];importedStockColumns=[];selectedImportColumns.clear();renderStockImport();
+    $("inImportStatus").textContent=err.message||"Could not read this file.";
+    toast($("inImportStatus").textContent,true);
+  }
+});
+$("inImportColumns").addEventListener("change",e=>{
+  const input=e.target.closest("[data-import-column]");if(!input)return;
+  const index=Number(input.dataset.importColumn);
+  if(input.checked)selectedImportColumns.add(index);else selectedImportColumns.delete(index);
+  const column=importedStockColumns.find(c=>c.index===index);
+  if(column?.target==="stock"||column?.target==="cost"){
+    importedStockRows.forEach(row=>{
+      const raw=input.checked?importedNumber(row.values[index]):null;
+      if(column.target==="stock")row.batchQty=raw!==null&&Number.isFinite(raw)&&raw>=0?raw:0;
+      else row.batchCost=raw!==null&&Number.isFinite(raw)&&raw>=0?raw:"";
+    });
+  }
+  renderStockImport();
+});
+$("inImportSearch").addEventListener("input",renderStockImport);
+function importedValue(row,target){
+  const col=importedStockColumns.find(c=>c.target===target&&selectedImportColumns.has(c.index));
+  return col?String(row.values[col.index]??"").trim():"";
+}
+function importedNumber(raw){
+  const cleaned=String(raw??"").replace(/NGN/gi,"").replace(/[₦$,\s]/g,"");
+  return cleaned===""?null:Number(cleaned)
+}
+function importedProductMatches(row){
+  const barcode=String(row.values[importedStockColumns.find(c=>c.target==="barcode")?.index]??"").trim().toLowerCase();
+  const name=String(row.values[importedStockColumns.find(c=>c.target==="name")?.index]??"").trim().toLowerCase();
+  return PA.filter(p=>(barcode&&String(p.barcode||"").trim().toLowerCase()===barcode)||
+    (name&&String(p.name||"").trim().toLowerCase()===name))
+}
+$("inImportRows").addEventListener("change",e=>{
+  const checkbox=e.target.closest("[data-import-select]");if(!checkbox)return;
+  importedStockRows[Number(checkbox.dataset.importSelect)].selected=checkbox.checked;
+  $("inImportSelectionCount").textContent=`${importedStockRows.filter(r=>r.selected).length} selected. Add all selected products at once.`;
+});
+$("inImportRows").addEventListener("input",e=>{
+  const quantity=e.target.closest("[data-import-qty]"),cost=e.target.closest("[data-import-cost]");
+  if(quantity)importedStockRows[Number(quantity.dataset.importQty)].batchQty=quantity.value;
+  if(cost)importedStockRows[Number(cost.dataset.importCost)].batchCost=cost.value;
+  const packRow=e.target.closest("[data-import-pack-row]");
+  if(packRow){
+    const row=importedStockRows[Number(packRow.dataset.importPackRow)];
+    row.packQuantities[Number(packRow.dataset.importPackCol)]=packRow.value;
+  }
+});
+$("inImportSelectAll").onclick=()=>{
+  importedStockRows.forEach(row=>row.selected=!row.error&&importedProductMatches(row).length<=1);
+  renderStockImport();
+};
+$("inImportClearSelection").onclick=()=>{importedStockRows.forEach(r=>r.selected=false);renderStockImport()};
+$("inImportBatchAdd").onclick=()=>guard($("inImportBatchAdd"),async()=>{
+  const rows=importedStockRows.filter(r=>r.selected);
+  if(!rows.length)throw new Error("Select at least one product.");
+  const defaultCategory=$("inImportCategory").value,defaultUnit=$("inImportUnit").value.trim(),batchNo=$("inImportBatchNo").value.trim()||"001";
+  const seenNames=new Set(),seenBarcodes=new Set(),seenSkus=new Set(),seenProducts=new Set();
+  let skippedPackPrices=0;
+  const prepared=rows.map(row=>{
+    const matches=importedProductMatches(row);
+    if(matches.length>1)throw new Error(`Row ${row.sourceRow} (${row.item}) matches more than one saved product. Resolve the name or barcode before importing.`);
+    const existing=matches[0]||null,name=importedValue(row,"name");
+    if(!name)throw new Error(`Row ${row.sourceRow}: select the Item column before batch adding.`);
+    if(existing&&seenProducts.has(existing.id))throw new Error(`${existing.name} appears more than once in this selection.`);
+    const barcode=importedValue(row,"barcode")||existing?.barcode||"";
+    let sku=importedValue(row,"sku")||existing?.sku||"";
+    if(!sku){do{sku=genSku()}while(seenSkus.has(sku.toLowerCase()))}
+    const qtyRaw=String(row.batchQty??"").trim(),qty=existing?0:qtyRaw===""?0:importedNumber(qtyRaw);
+    const cost=row.batchCost===""?null:importedNumber(row.batchCost);
+    if(!existing&&(qty===null||!Number.isFinite(qty)||qty<0))throw new Error(`Row ${row.sourceRow}: opening quantity must be zero or greater.`);
+    if(cost!==null&&(!Number.isFinite(cost)||cost<0))throw new Error(`Row ${row.sourceRow} (${name}): unit cost must be zero or greater.`);
+    const normalizedName=name.toLowerCase(),normalizedBarcode=barcode.toLowerCase(),normalizedSku=sku.toLowerCase();
+    if(PA.some(p=>p.id!==existing?.id&&String(p.name||"").trim().toLowerCase()===normalizedName))throw new Error(`${name} already exists but did not match uniquely. Check its barcode.`);
+    if(barcode&&PA.some(p=>p.id!==existing?.id&&String(p.barcode||"").trim().toLowerCase()===normalizedBarcode))throw new Error(`Barcode ${barcode} is already assigned to another product.`);
+    if(PA.some(p=>p.id!==existing?.id&&String(p.sku||"").trim().toLowerCase()===normalizedSku)||seenSkus.has(normalizedSku))throw new Error(`SKU ${sku} is already in use.`);
+    if(seenNames.has(normalizedName))throw new Error(`${name} appears more than once in this selection.`);
+    if(barcode&&seenBarcodes.has(normalizedBarcode))throw new Error(`Barcode ${barcode} appears more than once in this selection.`);
+    seenNames.add(normalizedName);if(existing)seenProducts.add(existing.id);if(barcode)seenBarcodes.add(normalizedBarcode);seenSkus.add(normalizedSku);
+    const packs=importedStockColumns.filter(c=>c.target.startsWith("pack:")&&selectedImportColumns.has(c.index)).flatMap(c=>{
+      const price=importedNumber(row.values[c.index]);if(price===null)return[];
+      if(!Number.isFinite(price)||price<0)throw new Error(`Row ${row.sourceRow}: pack price must be zero or greater.`);
+      const packQtyRaw=String(row.packQuantities[c.index]??"").trim();
+      if(!packQtyRaw){skippedPackPrices++;return[]}
+      const packQty=Number(packQtyRaw);
+      if(!Number.isFinite(packQty)||!(packQty>0))throw new Error(`Enter a valid base-unit quantity for ${c.label} on ${name}, or leave it blank to skip that pack price.`);
+      const n=(c.target.match(/\d+/)||[])[0]||"1";
+      return[{name:`Package ${n}`,qty:packQty,price}]
+    });
+    const retail=importedNumber(importedValue(row,"retail")),wholesale=importedNumber(importedValue(row,"wholesale"));
+    if(retail!==null&&(!Number.isFinite(retail)||retail<0)||wholesale!==null&&(!Number.isFinite(wholesale)||wholesale<0))throw new Error(`Row ${row.sourceRow}: retail and wholesale prices must be zero or greater.`);
+    const rowCategory=importedValue(row,"category").trim();
+    const category=C.find(c=>c.name.toLowerCase()===rowCategory.toLowerCase())?.name||defaultCategory||existing?.category||"";
+    const unit=importedValue(row,"unit").trim()||defaultUnit||existing?.unit||"";
+    const supplier=importedValue(row,"supplier").trim()||existing?.supplier||"";
+    const pref=existing?doc(db,"products",existing.id):doc(collection(db,"products")),units=r6(qty),unitCost=cost??(existing?.cost||0);
+    const data={name,sku,barcode,category,supplier,unit,updatedAt:serverTimestamp()};
+    if(existing){
+      if(cost!==null)data.cost=Math.round(unitCost*100)/100;
+      if(retail!==null)data.price=retail;
+      if(wholesale!==null)data.wholesalePrice=wholesale;
+      if(packs.length)data.packs=packs;
+    }else{
+      Object.assign(data,{packs,price:retail??0,cost:Math.round(unitCost*100)/100,minStock:5,stock:units,archived:false,createdAt:serverTimestamp()});
+      if(wholesale!==null)data.wholesalePrice=wholesale;
+    }
+    return{row,pref,data,existing,qty:units,unitCost}
+  });
+  const replacements=prepared.filter(item=>item.existing);
+  if(replacements.length){
+    const names=replacements.slice(0,5).map(item=>item.data.name).join(", ");
+    const more=replacements.length>5?` and ${replacements.length-5} more`:"";
+    if(!confirm(`Replace details for ${replacements.length} existing product${replacements.length===1?"":"s"} (${names}${more})? Current stock and batch history will be kept.`))return;
+  }
+  let completed=0;
+  try{
+    for(let offset=0;offset<prepared.length;offset+=150){
+      const chunk=prepared.slice(offset,offset+150);
+      await runTx(async t=>{
+        for(const item of chunk){
+          if(item.existing)t.update(item.pref,item.data);
+          else t.set(item.pref,item.data);
+          if(!item.existing&&item.qty>0){
+            const batchRef=doc(collection(db,"batches"));
+            t.set(batchRef,{productId:item.pref.id,batchNo,qtyReceived:item.qty,qtyRemaining:item.qty,unitCost:item.unitCost,
+              expiry:$("inImportExpiry").value?Timestamp.fromDate(new Date($("inImportExpiry").value)):null,
+              ref:$("inImportRef").value.trim(),receivedAt:nowTs(),by:user.email});
+            t.set(doc(collection(db,"movements")),{productId:item.pref.id,batchId:batchRef.id,qty:item.qty,reason:"Stock in",note:"Bulk import",ref:$("inImportRef").value.trim(),by:user.email,at:nowTs()})
+          }
+        }
+      });
+      chunk.forEach(item=>item.row.selected=false);
+      completed+=chunk.length;
+    }
+  }catch(err){
+    if(completed){await load();renderStockImport();throw new Error(`Imported ${completed} of ${prepared.length} products before the import stopped: ${err.message}`)}
+    throw err
+  }
+  await load();renderStockImport();toast(`Imported ${prepared.length} product${prepared.length===1?"":"s"}; replaced ${replacements.length} existing${skippedPackPrices?`; skipped ${skippedPackPrices} pack price${skippedPackPrices===1?"":"s"} without a quantity`:""}`);
+});
+$("inImportRows").addEventListener("click",e=>{
+  const button=e.target.closest("[data-import-row]");if(!button)return;
+  const row=importedStockRows[Number(button.dataset.importRow)];if(!row||row.error)return;
+  const barcode=importedStockColumns.find(c=>c.target==="barcode");
+  const rowBarcode=barcode?String(row.values[barcode.index]??"").trim():"";
+  const match=PA.filter(p=>(rowBarcode&&p.barcode&&String(p.barcode).trim()===rowBarcode)||
+    [p.name,p.sku].some(v=>v&&String(v).trim().toLowerCase()===row.item.toLowerCase()));
+  if(match.length===1){
+    const p=match[0];
+    if(rowBarcode&&p.barcode&&String(p.barcode).trim()!==rowBarcode){
+      toast(`Barcode on the spreadsheet conflicts with the saved barcode for ${p.name}.`,true);return
+    }
+    $("in_q").value="";$("in_c").value="";$("in_x").value="0";$("in_ref").value="";
+    $("in_b").value="";$("in_e").value="";$("in_n").value="";
+    setMode("batch");$("in_p").value=p.id;$("in_s").value=`${p.name} (${p.sku})`;
+    $("inImportBarcode").value=rowBarcode;
+    $("in_i").textContent=`In stock: ${p.stock} ${p.unit}`;packSel("in_u",p);
+    const cost=importedNumber(importedValue(row,"cost"));if(cost!==null&&cost>=0)$("in_c").value=cost;
+    $("in_q").focus();$("inForm").scrollIntoView({behavior:"smooth",block:"start"});return;
+  }
+  if(match.length>1){toast("More than one product matches this item. Refine the name or barcode before importing.",true);return}
+  $("inImportBarcode").value="";
+  setMode("new");$("pReset").click();
+  const apply=(target,id)=>{const value=importedValue(row,target);if(value)$(id).value=value};
+  apply("name","p_name");apply("barcode","p_barcode");apply("sku","p_sku");apply("supplier","p_supplier");apply("unit","p_unit");
+  const retail=importedNumber(importedValue(row,"retail"));if(retail!==null&&retail>=0)$("p_price").value=retail;
+  const wholesale=importedNumber(importedValue(row,"wholesale"));if(wholesale!==null&&wholesale>=0)$("p_wprice").value=wholesale;
+  const stock=importedNumber(importedValue(row,"stock"));if(stock!==null&&stock>=0)$("ns_q").value=stock;
+  const cost=importedNumber(importedValue(row,"cost"));if(cost!==null&&cost>=0)$("ns_c").value=cost;
+  const category=importedValue(row,"category");
+  if(category){
+    const option=[...$("p_category").options].find(o=>o.value.toLowerCase()===category.toLowerCase()||o.textContent.trim().toLowerCase()===category.toLowerCase());
+    if(option)$("p_category").value=option.value;
+  }
+  const packCols=importedStockColumns.filter(c=>c.target.startsWith("pack:")&&selectedImportColumns.has(c.index));
+  for(const col of packCols){
+    const value=importedNumber(row.values[col.index]);if(value===null||value<0)continue;
+    const quantityRaw=String(row.packQuantities[col.index]??"").trim();if(!quantityRaw)continue;
+    const quantity=Number(quantityRaw);if(!Number.isFinite(quantity)||quantity<=0)throw new Error(`Enter a valid base-unit quantity for ${col.label}, or leave it blank to skip that pack price.`);
+    const number=(col.target.match(/\d+/)||[])[0]||String($("packRows").children.length+1);
+    addPackRow(`Package ${number}`,quantity,value,"");
+  }
+  refreshNs();
+  $("pForm").scrollIntoView({behavior:"smooth",block:"start"});
+  $("p_name").focus();
+});
 
 const outHint=()=>{const p=prodOf($("out_p").value);if(!p)return;const pk=packsOf(p)[+$("out_u").value],q=num("out_q"),n=pk?r6(q*pk.qty):0;
   $("out_i").textContent=`In stock: ${p.stock} ${p.unit}`+(q>0&&pk?.qty>1?`. Removing ${n} ${p.unit}`:"")+(n>p.stock?". That is more than you have.":"")};
@@ -405,15 +774,18 @@ $("out_u").addEventListener("change",outHint);$("out_q").addEventListener("input
 // ---- stock in (one atomic transaction: product + batch + movement)
 $("inForm").onsubmit=e=>{e.preventDefault();guard($("inForm").querySelector(".btn"),async()=>{
   const pid=$("in_p").value;if(!pid)throw new Error("Choose a product.");if(num("in_q")<=0)throw new Error("Quantity must be greater than zero.");
+  const importedBarcode=$("inImportBarcode").value.trim();
+  if(importedBarcode&&PA.some(p=>p.id!==pid&&String(p.barcode||"").trim()===importedBarcode))throw new Error("That barcode is already assigned to another product.");
   await runTx(async t=>{
     const pref=doc(db,"products",pid),snap=await t.get(pref),p=snap.data();
+    if(importedBarcode&&p.barcode&&String(p.barcode).trim()!==importedBarcode)throw new Error("The spreadsheet barcode conflicts with the saved product barcode.");
     const pk=packsOf(p)[+$("in_u").value];if(!pk)throw new Error("Choose a purchase unit.");
     const units=r6(num("in_q")*pk.qty);
     const unitCost=(num("in_c")*num("in_q")+num("in_x"))/units; // landed cost per base unit
     const newStock=r6(p.stock+units);
     const avg=newStock>0?((p.stock*p.cost)+(units*unitCost))/newStock:unitCost; // weighted average cost
     const bref=doc(collection(db,"batches"));
-    t.update(pref,{stock:increment(units),cost:Math.round(avg*100)/100,updatedAt:serverTimestamp()});
+    t.update(pref,{...(importedBarcode?{barcode:importedBarcode}:{}),stock:increment(units),cost:Math.round(avg*100)/100,updatedAt:serverTimestamp()});
     t.set(bref,{productId:pid,batchNo:$("in_b").value.trim(),qtyReceived:units,qtyRemaining:units,unitCost,
       expiry:$("in_e").value?Timestamp.fromDate(new Date($("in_e").value)):null,ref:$("in_ref").value,receivedAt:nowTs(),by:user.email});
     t.set(doc(collection(db,"movements")),{productId:pid,batchId:bref.id,qty:units,reason:"Stock in",note:$("in_n").value,ref:$("in_ref").value,by:user.email,at:nowTs()});
@@ -508,10 +880,10 @@ const ruleText=c=>{const e=v=>v===""||v==null;
   e(c.defaultMarkup)&&e(c.defaultWholesale)?"":`otherwise retail ${e(c.defaultMarkup)?"none":c.defaultMarkup+"%"}, wholesale ${e(c.defaultWholesale)?"none":c.defaultWholesale+"%"}`].filter(Boolean).join("; ")||"No rules"};
 function settingsView(){
   shopsView();rcFill(RC);
-  $("csList").innerHTML=C.length?"<table><tr><th>Category</th><th>Shop</th><th>Markup rules</th><th>Minimum stock</th><th>Expiry reminder</th><th>Products</th><th></th></tr>"+C.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(shopIdsOf(c).map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"Unassigned")}</td><td style="white-space:normal">${esc(ruleText(c))}</td><td>${c.minStock===""||c.minStock==null?"Not set":c.minStock}</td><td>${c.expiryMonths} mo before</td><td>${PA.filter(p=>p.category===c.name).length}</td>
+  $("csList").innerHTML=C.length?"<table><tr><th>Category</th><th>Shop</th><th>Markup rules</th><th>Discount</th><th>Minimum stock</th><th>Expiry reminder</th><th>Products</th><th></th></tr>"+C.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(shopIdsOf(c).map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"Unassigned")}</td><td style="white-space:normal">${esc(ruleText(c))}</td><td>${c.discountType==="percent"?`${c.discountValue}% off`:c.discountType==="fixed"?`${naira(c.discountValue)} off per sold unit`:"—"}</td><td>${c.minStock===""||c.minStock==null?"Not set":c.minStock}</td><td>${c.expiryMonths} mo before</td><td>${PA.filter(p=>p.category===c.name).length}</td>
     <td><button class="btn sm ghost" data-ce="${c.id}">Edit</button> <button class="btn sm ghost" data-cd="${c.id}">Delete</button></td></tr>`).join("")+"</table>":'<p class="empty">No categories yet. Add your first one above.</p>';
   $("csList").querySelectorAll("[data-ce]").forEach(b=>b.onclick=()=>{const c=C.find(x=>x.id===b.dataset.ce);
-    $("csForm").reset();$("csRules").innerHTML="";$("cs_id").value=c.id;$("cs_name").value=c.name;$("cs_def").value=c.defaultMarkup??"";$("cs_dw").value=c.defaultWholesale??"";$("cs_exp").value=c.expiryMonths??1;$("cs_min").value=c.minStock??"";csShopsDraw(shopIdsOf(c));
+    $("csForm").reset();$("csRules").innerHTML="";$("cs_id").value=c.id;$("cs_name").value=c.name;$("cs_def").value=c.defaultMarkup??"";$("cs_dw").value=c.defaultWholesale??"";$("cs_discountType").value=c.discountType||"";$("cs_discountValue").value=c.discountValue??"";$("cs_exp").value=c.expiryMonths??1;$("cs_min").value=c.minStock??"";csShopsDraw(shopIdsOf(c));
     (c.rules||[]).forEach(r=>ruleRow(r));scrollTo(0,0)});
   $("csList").querySelectorAll("[data-cd]").forEach(b=>b.onclick=()=>guard(b,async()=>{
     const c=C.find(x=>x.id===b.dataset.cd);
@@ -531,9 +903,10 @@ $("csForm").onsubmit=e=>{e.preventDefault();guard($("csSave"),async()=>{
     if(v===""||mk==="")throw new Error("Fill in the cost and retail markup for every rule, or remove the empty rule.");
     return{op,value:parseFloat(v),markup:parseFloat(mk),wholesale:wh===""?"":parseFloat(wh)}});
   const defRaw=$("cs_def").value,dwRaw=$("cs_dw").value,expiryMonths=parseFloat($("cs_exp").value);
+  const discount=readDiscount("cs_discountType","cs_discountValue","category");
   if(!(expiryMonths>0))throw new Error("Expiry reminder must be above zero months.");
   const minRaw=$("cs_min").value;if(minRaw!==""&&!(parseFloat(minRaw)>=0))throw new Error("Minimum stock cannot be negative.");
-  const data={name,shopIds,minStock:minRaw===""?"":parseFloat(minRaw),rules,defaultMarkup:defRaw===""?"":parseFloat(defRaw),defaultWholesale:dwRaw===""?"":parseFloat(dwRaw),expiryMonths,updatedAt:serverTimestamp()};
+  const data={name,shopIds,minStock:minRaw===""?"":parseFloat(minRaw),rules,defaultMarkup:defRaw===""?"":parseFloat(defRaw),defaultWholesale:dwRaw===""?"":parseFloat(dwRaw),...discount,expiryMonths,updatedAt:serverTimestamp()};
   const old=id?C.find(c=>c.id===id):null,renamed=old&&old.name!==name?PA.filter(p=>p.category===old.name):[];
   await runTx(async t=>{
     t.set(id?doc(db,"categories",id):doc(collection(db,"categories")),data);
@@ -596,18 +969,54 @@ $("tx_p").onchange=()=>{txToggle();txLoad()};
 $("tx_r").onchange=txDraw;$("tx_q").oninput=txDraw;$("tx_csv").onclick=txExport;
 // ---- sales: cart, manual price, discount, atomic stock deduction, receipts
 let CART=[],saving=false;
+function renderHeldSales(){
+  const box=$("slHeld");if(!box)return;
+  if(!user){box.hidden=true;box.innerHTML="";return}
+  if(heldSalesError){box.hidden=false;box.innerHTML=`<h4>HELD SALES</h4><p class="err">${esc(heldSalesError)}</p>`;return}
+  if(heldSalesLoading){box.hidden=false;box.innerHTML='<h4>HELD SALES</h4><p class="hint">Syncing held sales for this account…</p>';return}
+  if(!heldSales.length){box.hidden=true;box.innerHTML="";return}
+  box.hidden=false;
+  box.innerHTML=`<h4>HELD SALES — THIS ACCOUNT</h4><div class="held">${heldSales.map(h=>{
+    const itemCount=(h.items||[]).reduce((sum,item)=>sum+(Number(item.q)||0),0),date=h.createdAt?.toDate?.()||new Date(h.createdMs||Date.now());
+    return`<div class="hld"><span><b>${esc(h.customer||"Sale in progress")}</b><small>${itemCount} item${itemCount===1?"":"s"} · ${naira(h.total||0)} · ${esc(h.shopName||"No shop")} · ${esc(date.toLocaleString())}</small></span><span class="row"><button type="button" class="btn sm" data-held-resume="${esc(h.id)}">Resume</button><button type="button" class="btn ghost sm" data-held-delete="${esc(h.id)}" aria-label="Delete held sale">×</button></span></div>`
+  }).join("")}</div>`
+}
+function startHeldSalesSync(uid){
+  heldSalesUnsub?.();heldSales=[];heldSalesLoading=true;heldSalesError="";renderHeldSales();
+  heldSalesUnsub=onSnapshot(query(collection(db,"heldSales"),where("ownerUid","==",uid)),snapshot=>{
+    heldSales=snapshot.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt?.toMillis?.()??b.createdMs??0)-(a.createdAt?.toMillis?.()??a.createdMs??0));
+    heldSalesLoading=false;heldSalesError="";renderHeldSales()
+  },error=>{
+    console.error(error);heldSalesLoading=false;heldSalesError="Could not sync held sales. Check the Firestore rules for the heldSales collection.";renderHeldSales()
+  })
+}
 const byExp=(a,b)=>(a.expiry?.seconds??9e12)-(b.expiry?.seconds??9e12);
 const money=n=>Math.round(n*100)/100;
 // default price for the chosen unit; pack prices fall back to base price x pack size
-const slPrice=(p,idx,type)=>{const pk=packsOf(p)[idx];if(!pk)return 0;const w=type==="wholesale";
+const slBasePrice=(p,idx,type)=>{const pk=packsOf(p)[idx];if(!pk)return 0;const w=type==="wholesale";
   const base=(w?p.wholesalePrice:p.price)||0;
   if(idx===0)return base;
   const own=w?pk.wholesale:pk.price;return own!=null?own:money(base*pk.qty)};
+function slPriceInfo(p,idx,type){
+  const original=slBasePrice(p,idx,type);
+  let price=original;
+  const discounts=[[catOf(p),"category"],[p,"product"]],applied=[];
+  discounts.forEach(([source,label])=>{
+    const discountType=source?.discountType,value=Number(source?.discountValue);
+    if(!["percent","fixed"].includes(discountType)||!Number.isFinite(value)||value<=0)return;
+    const amount=Math.min(price,discountType==="percent"?price*value/100:value);
+    price=money(Math.max(0,price-amount));
+    applied.push(discountType==="percent"?`${label} ${value}%`:`${label} ${naira(value)}`);
+  });
+  return{original,price,applied}
+}
+const slPrice=(p,idx,type)=>slPriceInfo(p,idx,type).price;
 function slHint(){
   const p=prodOf($("sl_p").value);if(!p)return;
   const idx=+$("sl_u").value,pk=packsOf(p)[idx],n=pk?r6(num("sl_q")*pk.qty):0;
   const used=r6(CART.filter(l=>l.pid===p.id).reduce((s,l)=>s+l.q*l.mult,0)),left=r6(p.stock-used);
-  $("sl_i").textContent=`In stock: ${p.stock} ${p.unit}`+(used?`, ${left} left after cart`:"")+(n>left?". That is more than you have.":"")+(slPrice(p,idx,$("sl_t").value)?"":`. No ${$("sl_t").value} price set, enter one.`)}
+  const priceInfo=slPriceInfo(p,idx,$("sl_t").value);
+  $("sl_i").textContent=`In stock: ${p.stock} ${p.unit}`+(used?`, ${left} left after cart`:"")+(n>left?". That is more than you have.":"")+(priceInfo.applied.length?`. Discounted from ${naira(priceInfo.original)} (${priceInfo.applied.join(" + ")})`:"")+(priceInfo.price?"":`. No ${$("sl_t").value} price set, enter one.`)}
 function slFill(){
   const p=prodOf($("sl_p").value);if(!p){$("sl_pr").value="";return}
   const v=slPrice(p,+$("sl_u").value,$("sl_t").value);$("sl_pr").value=v||"";slHint()}
@@ -647,7 +1056,7 @@ function slTot(){
   return{sub,disc,total:money(sub-disc)}}
 function slSum(){const T=slTot(),ps=readPays(T.total),paid=money(ps.reduce((s,p)=>s+p.amount,0)),show=ps.length>1||(ps[0]&&ps[0].raw!=="");
   $("slTot").innerHTML=`<div><span>Subtotal</span><b>${naira(T.sub)}</b></div><div><span>Discount</span><b>${T.disc?"− "+naira(T.disc):naira(0)}</b></div><div class="gt"><span>Total</span><span>${naira(T.total)}</span></div>${show?`<div><span>Paid</span><b>${naira(paid)}</b></div><div><span>${paid>=T.total?"Change":"Remaining"}</span><b>${naira(money(Math.abs(paid-T.total)))}</b></div>`:""}`;
-  $("slDone").disabled=!CART.length||saving}
+  $("slDone").disabled=!CART.length||saving;$("slHold").disabled=!CART.length||saving}
 function slCartDraw(){
   $("slCart").innerHTML=(CART.length?`<table><tr><th>Item</th><th>Qty</th><th>Price (₦)</th><th>Total</th><th></th></tr>${CART.map((l,i)=>`<tr data-i="${i}"><td>${esc(l.name)}<small class="hint" style="display:block">${esc(l.pname)}${l.mult>1?` (${l.mult} ${esc(l.unit)})`:""}</small></td><td><input class="c_q" type="number" min="0" step="any" value="${l.q}"></td><td><input class="c_p" type="number" min="0" step="0.01" value="${l.price}"></td><td class="c_t">${naira(slLine(l))}</td><td><button type="button" class="btn sm ghost c_x" aria-label="Remove">×</button></td></tr>`).join("")}</table>`:'<p class="empty">The cart is empty. Search a product above and add it.</p>');
   slSum()}
@@ -657,6 +1066,62 @@ $("slCart").addEventListener("input",e=>{const tr=e.target.closest("tr[data-i]")
 $("slCart").addEventListener("click",e=>{const b=e.target.closest(".c_x");if(!b)return;CART.splice(+b.closest("tr").dataset.i,1);slCartDraw()});
 $("slCheck").addEventListener("input",slSum);
 $("slClear").onclick=()=>{if(CART.length&&!confirm("Clear the whole cart?"))return;CART=[];$("slCheck").reset();payReset();slCartDraw()};
+$("slHold").onclick=()=>guard($("slHold"),async()=>{
+  if(!CART.length)throw new Error("Add at least one product before keeping a sale.");
+  if(!user?.uid)throw new Error("Sign in again before keeping this sale.");
+  if(SH.length&&!shop)throw new Error("Choose a shop before keeping this sale.");
+  const totals=slTot(),payments=readPays(totals.total).map(p=>({method:p.method,amount:p.raw}));
+  const ref=doc(collection(db,"heldSales")),createdMs=Date.now();
+  await runTx(async t=>t.set(ref,{ownerUid:user.uid,shopId:shop||"",
+    shopName:SH.find(s=>s.id===shop)?.name||"",items:CART.map(item=>({...item})),
+    customer:$("sl_cu").value.trim(),note:$("sl_n").value.trim(),discountType:$("sl_dt").value,
+    discountValue:$("sl_dv").value,subtotal:totals.sub,discount:totals.disc,total:totals.total,
+    payments,createdMs,createdAt:serverTimestamp(),updatedAt:serverTimestamp()}));
+  CART=[];$("slCheck").reset();payReset();slReset();slCartDraw();
+  toast("Sale kept. It will appear on other devices when synced.")
+}).finally(slSum);
+async function resumeHeldSale(id){
+  const held=heldSales.find(item=>item.id===id);
+  if(!held||held.ownerUid!==user?.uid)throw new Error("This held sale is no longer available to your account.");
+  if(CART.length&&!confirm("Replace the current sale with this held sale?"))return;
+  if(held.shopId&&held.shopId!==shop){
+    if(!allowedShops().some(s=>s.id===held.shopId))throw new Error("You do not have access to the shop for this held sale.");
+    shop=held.shopId;localStorage.setItem("dr_shop",shop);$("shopSel").value=shop;await load()
+  }
+  const items=(held.items||[]).map(line=>{
+    const p=P.find(product=>product.id===line.pid);
+    if(!p)throw new Error(`${line.name||"An item"} is no longer available in this shop.`);
+    let idx=Number(line.idx),pk=packsOf(p)[idx];
+    if(!pk||pk.qty!==Number(line.mult)){
+      idx=packsOf(p).findIndex(pack=>pack.name===line.pname&&pack.qty===Number(line.mult));
+      pk=packsOf(p)[idx]
+    }
+    if(!pk)throw new Error(`The saved unit for ${line.name} is no longer available.`);
+    const q=Number(line.q),price=Number(line.price);
+    if(!Number.isFinite(q)||q<=0||!Number.isFinite(price)||price<0)throw new Error(`The saved quantity or price for ${line.name} is invalid.`);
+    return{pid:p.id,name:p.name,sku:p.sku||"",unit:p.unit||"",pname:pk.name,idx,mult:pk.qty,q,price}
+  });
+  if(!items.length)throw new Error("This held sale contains no items.");
+  await runTx(async t=>t.delete(doc(db,"heldSales",id)));
+  CART=items;$("sl_cu").value=held.customer||"";$("sl_n").value=held.note||"";
+  $("sl_dt").value=held.discountType==="pct"?"pct":"amt";$("sl_dv").value=held.discountValue??0;
+  $("sl_p").value="";$("sl_s").value="";packSel("sl_u",null);$("sl_pr").value="";$("sl_i").textContent="";$("sl_card").innerHTML=SL_EMPTY;
+  $("slPays").innerHTML="";
+  const payments=Array.isArray(held.payments)?held.payments:[];
+  if(payments.length)payments.forEach(p=>payRow(PAYM.includes(p.method)?p.method:"Cash",p.amount??""));else payRow();
+  slCartDraw();slListDraw();toast("Held sale restored")
+}
+$("slHeld").addEventListener("click",e=>{
+  const resume=e.target.closest("[data-held-resume]");
+  if(resume){guard(resume,()=>resumeHeldSale(resume.dataset.heldResume));return}
+  const remove=e.target.closest("[data-held-delete]");
+  if(remove)guard(remove,async()=>{
+    const held=heldSales.find(item=>item.id===remove.dataset.heldDelete);
+    if(!held||held.ownerUid!==user?.uid)throw new Error("This held sale is no longer available to your account.");
+    if(!confirm("Delete this held sale from all devices?"))return;
+    await runTx(async t=>t.delete(doc(db,"heldSales",held.id)));toast("Held sale deleted")
+  })
+});
 
 const slNo=()=>{const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789",d=new Date();
   return`S${d.getFullYear()}${pad2(d.getMonth()+1)}${pad2(d.getDate())}-`+Array.from({length:6},()=>A[Math.floor(Math.random()*A.length)]).join("")};
@@ -686,12 +1151,11 @@ $("slCheck").onsubmit=e=>{e.preventDefault();if(saving)return;saving=true;guard(
   const receiptNo=slNo(),sref=doc(collection(db,"sales")),customer=$("sl_cu").value.trim(),note=$("sl_n").value.trim();
   let sale;
   await runTx(async t=>{
-    const PD={},BT={},pids=[...new Set(CART.map(l=>l.pid))];
-    for(const pid of pids){ // all reads first
+    const PD={},BT={},batchRows={},pids=[...new Set(CART.map(l=>l.pid))];
+    for(const pid of pids){
       const s=await t.get(doc(db,"products",pid));if(!s.exists())throw new Error("A product in the cart no longer exists.");
-      PD[pid]={ref:s.ref,d:s.data(),stock:s.data().stock,start:s.data().stock};BT[pid]=[];
-      for(const b of B.filter(x=>x.productId===pid&&x.qtyRemaining>0).sort(byExp)){
-        const bs=await t.get(doc(db,"batches",b.id));if(bs.exists()&&bs.data().qtyRemaining>0)BT[pid].push({ref:bs.ref,id:b.id,left:bs.data().qtyRemaining,start:bs.data().qtyRemaining})}}
+      PD[pid]={ref:s.ref,d:s.data(),stock:s.data().stock,start:s.data().stock};
+      BT[pid]=new Map();batchRows[pid]=B.filter(b=>b.productId===pid&&b.qtyRemaining>0).sort(byExp)}
     const mv=[],items=[];let costTotal=0;
     for(const l of CART){
       const x=PD[l.pid],qty=r6(l.q*l.mult);
@@ -699,8 +1163,17 @@ $("slCheck").onsubmit=e=>{e.preventDefault();if(saving)return;saving=true;guard(
       x.stock=r6(x.stock-qty);
       const nt=`Sale ${receiptNo}`+(customer?` · ${customer}`:"")+(l.mult>1?` · ${l.q} ${l.pname} (${qty} ${x.d.unit})`:"");
       let need=qty;
-      for(const b of BT[l.pid]){if(need<=0)break;const take=Math.min(need,b.left);
-        if(take>0){b.left=r6(b.left-take);need=r6(need-take);mv.push({productId:l.pid,batchId:b.id,qty:-take,note:nt})}}
+      for(const candidate of batchRows[l.pid]){
+        if(need<=0)break;
+        let b=BT[l.pid].get(candidate.id);
+        if(!b){
+          const bs=await t.get(doc(db,"batches",candidate.id));
+          if(!bs.exists()||!(bs.data().qtyRemaining>0))continue;
+          b={ref:bs.ref,id:candidate.id,left:bs.data().qtyRemaining,start:bs.data().qtyRemaining};BT[l.pid].set(candidate.id,b)
+        }
+        const take=Math.min(need,b.left);
+        if(take>0){b.left=r6(b.left-take);need=r6(need-take);mv.push({productId:l.pid,batchId:b.id,qty:-take,note:nt})}
+      }
       if(need>0)mv.push({productId:l.pid,batchId:null,qty:-need,note:nt});
       costTotal+=(x.d.cost||0)*qty;
       items.push({productId:l.pid,name:x.d.name,sku:x.d.sku||"",unit:x.d.unit,packName:l.pname,packQty:l.mult,qty:l.q,baseQty:qty,unitPrice:l.price,lineTotal:slLine(l)})}
@@ -773,7 +1246,6 @@ function slTab(t){slMode=t;
 function slToday(){} // today's sales now live in the Sales report panel
 
 const SV_PAYS=["Cash","Transfer","POS","Credit (pay later)"];
-const SV={rv:{el:"slRv",rows:[],shown:[],req:0,built:0},sr:{el:"slSr",rows:[],shown:[],req:0,built:0}};
 const svDraw=k=>k==="rv"?rvDraw():srDraw();
 function svBuild(k){const s=SV[k];if(s.built)return;s.built=1;
   $(s.el).innerHTML=`<div class="card grid svf">
@@ -805,17 +1277,23 @@ function svRange(k){
     let a=fromYmd($(k+"_f").value),b=fromYmd($(k+"_t").value);if(b<a){const x=a;a=b;b=x}return[a,add(b,1)]}
   if(!$(k+"_d").value)return null;const d=fromYmd($(k+"_d").value);
   if(p==="day")return[d,add(d,1)];if(p==="pweek"){const a=wk(d);return[a,add(a,7)]}return mo(d)}
-async function svLoad(k){
+function svLoad(k){
   const s=SV[k],r=svRange(k),my=++s.req;
+  s.unsub?.();s.unsub=null;s.rfUnsub?.();s.rfUnsub=null;s.rf=[];
   if(!r){s.rows=[];$(k+"_r").textContent="";$(k+"_o").innerHTML='<p class="empty">Pick a date to see sales.</p>';return}
   const last=new Date(r[1]-1),f=x=>x.toLocaleDateString("en-NG");
   $(k+"_r").textContent="Showing "+f(r[0])+(r[0].toDateString()===last.toDateString()?"":" to "+f(last));
   $(k+"_o").innerHTML='<p class="empty">Loading…</p>';
-  try{const q=await getDocs(query(collection(db,"sales"),where("at",">=",Timestamp.fromDate(r[0])),where("at","<",Timestamp.fromDate(r[1])),orderBy("at","desc")));
-    if(my!==s.req)return;s.rows=q.docs.map(d=>({id:d.id,...d.data()}));
-    if(k==="sr"){try{const q2=await getDocs(query(collection(db,"refunds"),where("at",">=",Timestamp.fromDate(r[0])),where("at","<",Timestamp.fromDate(r[1])),orderBy("at","desc")));s.rf=q2.docs.map(d=>d.data()).filter(rfScope)}catch{s.rf=[]}if(my!==s.req)return}
-    svDraw(k)}
-  catch(e){console.error(e);if(my===s.req)$(k+"_o").innerHTML='<p class="empty">Could not load sales. Check your connection and the Firestore rules for the sales collection.</p>'}}
+  s.unsub=onSnapshot(query(collection(db,"sales"),where("at",">=",Timestamp.fromDate(r[0])),where("at","<",Timestamp.fromDate(r[1])),orderBy("at","desc")),snapshot=>{
+    if(my!==s.req)return;
+    s.rows=snapshot.docs.map(d=>({id:d.id,...d.data()}));svDraw(k)
+  },error=>{
+    console.error(error);if(my===s.req)$(k+"_o").innerHTML='<p class="empty">Could not load sales. Check your connection and the Firestore rules for the sales collection.</p>'
+  });
+  if(k==="sr")s.rfUnsub=onSnapshot(query(collection(db,"refunds"),where("at",">=",Timestamp.fromDate(r[0])),where("at","<",Timestamp.fromDate(r[1])),orderBy("at","desc")),snapshot=>{
+    if(my!==s.req)return;s.rf=snapshot.docs.map(d=>d.data()).filter(rfScope);svDraw(k)
+  },error=>{console.error(error);if(my===s.req){s.rf=[];svDraw(k)}})
+}
 function svFilter(k,pay=true){
   const m=pay?$(k+"_m").value:"",q=$(k+"_q").value.trim().toLowerCase();
   return SV[k].rows.filter(r=>inScope(r.shopId)&&(!m||hasPay(r,m))&&(!q||[r.receiptNo,r.customer,r.by,r.payment,r.note,...(r.items||[]).map(i=>i.name+" "+(i.sku||""))].join(" ").toLowerCase().includes(q)))}

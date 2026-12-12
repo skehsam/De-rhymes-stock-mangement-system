@@ -24,6 +24,13 @@ service cloud.firestore {
     match /movements/{id}   { allow read, create: if signedIn(); }
     match /sales/{id}       { allow read, create: if signedIn(); }
     match /priceChanges/{id}{ allow read, create: if signedIn(); }
+    match /heldSales/{id} {
+      allow read: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
+                    && request.resource.data.ownerUid == request.auth.uid;
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+    }
 
     // refunds: everyone signed in can read (the Sales report subtracts refunds),
     // only admins can create, and nobody can edit or delete a refund afterwards

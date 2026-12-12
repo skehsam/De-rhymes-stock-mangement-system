@@ -5,6 +5,7 @@
 <meta name="theme-color" content="#1F2166"><link rel="icon" href="logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script>(function(){try{document.documentElement.dataset.theme=localStorage.getItem("dr_theme")==="dark"?"dark":"light"}catch{document.documentElement.dataset.theme="light"}})();</script>
 <link rel="stylesheet" href="styles.css">
 </head><body>
 <section id="login" class="login">
@@ -18,6 +19,7 @@
     <button type="button" id="bioLogin" class="btn ghost" hidden>Sign in with Face ID / fingerprint</button>
   </form>
 </section>
+<button type="button" class="theme-toggle" id="themeToggle" aria-label="Switch to dark mode">◐ Dark mode</button>
 <div id="app" hidden>
   <aside id="side">
     <div class="brand">
@@ -85,6 +87,8 @@
           <h3>Selling prices <small>(type them in yourself, or leave empty and set them later in the Pricing calculator)</small></h3>
           <label>Retail price per base unit (₦)<input id="p_price" type="number" min="0" step="0.01"></label>
           <label>Wholesale price per base unit (₦)<input id="p_wprice" type="number" min="0" step="0.01"></label>
+          <label>Product discount type<select id="p_discountType"><option value="">No product discount</option><option value="percent">Percentage off</option><option value="fixed">Fixed amount off per sold unit</option></select></label>
+          <label>Product discount value<input id="p_discountValue" type="number" min="0" step="0.01" placeholder="Leave blank when no discount"></label>
         </div>
 
         <div class="sub" id="packBox">
@@ -107,8 +111,27 @@
         <div class="row"><button class="btn" id="pSave">Save product &amp; stock in</button><button type="button" id="pReset" class="btn ghost">Clear</button></div>
       </form>
 
+      <div class="card stock-import">
+        <h3>Import items from CSV or Excel <small>Retail Price and Wholesale Price are imported as their respective selling prices. Unit cost is optional; if omitted, it remains unchanged for existing products and defaults to zero for new products. Leave units per pack blank to skip that pack price while still importing the product. Select all valid rows to add or replace the full list at once. Existing products require confirmation and keep their current stock and batch history. Category and base unit are optional; items without a category are available in all shops.</small></h3>
+        <label>CSV or Excel file<input id="inImportFile" type="file" accept=".csv,.xlsx,.xls"></label>
+        <p id="inImportStatus" class="hint" role="status"></p>
+        <div id="inImportColumns" class="import-columns"></div>
+        <div id="inImportBatch" class="import-batch" hidden>
+          <h4>Add or replace selected products</h4>
+          <label>Category (optional)<select id="inImportCategory"></select></label>
+          <label>Base unit (optional)<input id="inImportUnit" placeholder="Leave blank if unknown"></label>
+          <label>Batch number<input id="inImportBatchNo" value="001" placeholder="Defaults to 001 for new products"></label>
+          <label>Invoice / reference<input id="inImportRef"></label>
+          <label>Expiry date<input id="inImportExpiry" type="date"></label>
+          <div class="row"><button type="button" class="btn ghost sm" id="inImportSelectAll">Select all valid products</button><button type="button" class="btn ghost sm" id="inImportClearSelection">Clear selection</button><button type="button" class="btn" id="inImportBatchAdd">Add / replace selected</button></div>
+          <p id="inImportSelectionCount" class="hint" role="status"></p>
+        </div>
+        <label id="inImportSearchLabel" hidden>Find an item<input id="inImportSearch" type="search" placeholder="Search imported items"></label>
+        <div id="inImportRows" class="tbl"></div>
+      </div>
       <form id="inForm" class="card grid">
         <div class="pick"><label for="in_s">Product</label><input id="in_s" type="search" placeholder="Search name, SKU or barcode" autocomplete="off"><input type="hidden" id="in_p"><div class="results" id="in_res" hidden></div><small class="hint" id="in_i"></small></div>
+        <input type="hidden" id="inImportBarcode">
         <label>Purchase unit<select id="in_u"></select></label>
         <label>Quantity<input id="in_q" type="number" min="0" step="any" required></label>
         <label>Unit cost per purchase unit (₦)<input id="in_c" type="number" min="0" step="0.01" required></label>
@@ -252,8 +275,10 @@
         <div style="grid-column:1/-1;display:grid;gap:6px"><span style="font-weight:500;font-size:13px">Shops <small style="font-weight:400;color:var(--mute)">tick every shop that sells this category</small></span><div id="cs_shops" class="chks"></div></div>
         <label>Default retail markup (%) <small>used when no rule below matches</small><input id="cs_def" type="number" min="0" step="0.01"></label>
         <label>Default wholesale markup (%) <small>used when no rule below matches</small><input id="cs_dw" type="number" min="0" step="0.01"></label>
+        <label>Category discount type<select id="cs_discountType"><option value="">No category discount</option><option value="percent">Percentage off</option><option value="fixed">Fixed amount off per sold unit</option></select></label>
+        <label>Category discount value<input id="cs_discountValue" type="number" min="0" step="0.01" placeholder="Leave blank when no discount"></label>
         <label>Minimum stock <small>low-stock alert starts at this level, counted in each product's base unit</small><input id="cs_min" type="number" min="0" step="any" placeholder="e.g. 10"></label>
-        <label>Expiry reminder (months before expiry)<input id="cs_exp" type="number" min="0.5" step="0.5" value="1" required></label>
+        <label>Expiry rem inder (months before expiry)<input id="cs_exp" type="number" min="0.5" step="0.5" value="1" required></label>
         <div class="sub" id="csBox">
           <h3>Markup rules by cost price <small>(checked top to bottom, the first match is used. Example: cost &lt; 10000 use 30% retail and 20% wholesale, cost &gt;= 10000 use 40% retail and 25% wholesale)</small></h3>
           <div id="csRules"></div>
