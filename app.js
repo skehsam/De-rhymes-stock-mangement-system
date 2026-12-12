@@ -1073,7 +1073,7 @@ $("slHold").onclick=()=>guard($("slHold"),async()=>{
   const totals=slTot(),payments=readPays(totals.total).map(p=>({method:p.method,amount:p.raw}));
   const ref=doc(collection(db,"heldSales")),createdMs=Date.now();
   await runTx(async t=>t.set(ref,{ownerUid:user.uid,shopId:shop||"",
-    shopName:SH.find(s=>s.id===shop)?.name||"",items:CART.map(item=>({...item})),
+    shopName:SH.find(s=>s.id===shop)?.name||"",items:CART.map(item=>({...item,sku:item.sku||"",unit:item.unit||""})),
     customer:$("sl_cu").value.trim(),note:$("sl_n").value.trim(),discountType:$("sl_dt").value,
     discountValue:$("sl_dv").value,subtotal:totals.sub,discount:totals.disc,total:totals.total,
     payments,createdMs,createdAt:serverTimestamp(),updatedAt:serverTimestamp()}));
