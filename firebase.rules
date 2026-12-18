@@ -6,38 +6,111 @@ service cloud.firestore {
     function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
     function isSuper() { return signedIn() && me().role == 'superadmin'; }
     function isAdmin() { return signedIn() && me().role in ['admin','superadmin']; }
+    function hasPermission(feature) {
+      return signedIn() && (feature == 'dashboard' || isAdmin()
+        || ('permissions' in me() && me().permissions is list
+          && me().permissions.hasAny([feature])));
+    }
+    function hasSupermarketAccess(id) {
+      return signedIn() && (isSuper()
+        || ('allSupermarkets' in me() && me().allSupermarkets == true)
+        || ('supermarkets' in me() && me().supermarkets is list
+          && me().supermarkets.hasAny([id])));
+    }
+    function tenantRead() {
+      return signedIn() && (isSuper() || (resource.data.supermarketId is string
+        && hasSupermarketAccess(resource.data.supermarketId)));
+    }
+    function tenantCreate() {
+      return signedIn() && (isSuper() || (request.resource.data.supermarketId is string
+        && hasSupermarketAccess(request.resource.data.supermarketId)));
+    }
+    function tenantUpdate() {
+      return isSuper() || (tenantRead()
+        && request.resource.data.supermarketId == resource.data.supermarketId
+        && hasSupermarketAccess(request.resource.data.supermarketId));
+    }
 
-    // staff accounts
     match /users/{uid} {
-      allow read: if signedIn();
+      allow read: if signedIn() && (request.auth.uid == uid || isSuper());
       allow create, update, delete: if isSuper();
     }
 
-    // username -> email lookup (must be readable before login)
     match /usernames/{name} {
       allow read: if true;
       allow create, update, delete: if isSuper();
     }
 
-    match /products/{id}    { allow read, write: if signedIn(); }
-    match /batches/{id}     { allow read, write: if signedIn(); }
-    match /movements/{id}   { allow read, create: if signedIn(); }
-    match /sales/{id}       { allow read, create: if signedIn(); }
-    match /priceChanges/{id}{ allow read, create: if signedIn(); }
-    match /heldSales/{id} {
-      allow read: if signedIn() && resource.data.ownerUid == request.auth.uid;
-      allow create: if signedIn() && request.resource.data.ownerUid == request.auth.uid;
-      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
-                    && request.resource.data.ownerUid == request.auth.uid;
-      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+    match /supermarkets/{id} {
+      allow read: if signedIn();
+      allow create, update, delete: if isSuper();
     }
 
-    // refunds: everyone signed in can read (the Sales report subtracts refunds),
-    // only admins can create, and nobody can edit or delete a refund afterwards
-    match /refunds/{id}     { allow read: if signedIn(); allow create: if isAdmin(); }
-
-    match /categories/{id}  { allow read: if signedIn(); allow write: if isAdmin(); }
-    match /shops/{id}       { allow read: if signedIn(); allow write: if isAdmin(); }
-    match /settings/{id}    { allow read: if signedIn(); allow write: if isAdmin(); }
+    match /products/{id} {
+      allow read: if tenantRead();
+      allow create: if tenantCreate() && (hasPermission('stockin') || hasPermission('products'));
+      allow update: if tenantUpdate() && (hasPermission('stockin') || hasPermission('stockout')
+        || hasPermission('sales') || hasPermission('refunds') || hasPermission('products'));
+      allow delete: if isSuper();
+    }
+    match /batches/{id} {
+      allow read: if tenantRead();
+      allow create: if tenantCreate() && (hasPermission('stockin') || hasPermission('sales') || hasPermission('refunds'));
+      allow update: if tenantUpdate() && (hasPermission('stockin') || hasPermission('stockout')
+        || hasPermission('sales') || hasPermission('refunds'));
+      allow delete: if isSuper();
+    }
+    match /movements/{id} {
+      allow read: if tenantRead() && (hasPermission('dashboard') || hasPermission('transactions')
+        || hasPermission('analytics') || hasPermission('accounting') || hasPermission('sales_report'));
+      allow create: if tenantCreate() && (hasPermission('stockin') || hasPermission('stockout')
+        || hasPermission('sales') || hasPermission('refunds'));
+      allow update, delete: if isSuper();
+    }
+    match /sales/{id} {
+      allow read: if tenantRead() && (hasPermission('sales_report') || hasPermission('accounting')
+        || hasPermission('analytics') || hasPermission('refunds'));
+      allow create: if tenantCreate() && hasPermission('sales');
+      allow update, delete: if isSuper();
+    }
+    match /refunds/{id} {
+      allow read: if tenantRead() && (hasPermission('refunds') || hasPermission('sales_report')
+        || hasPermission('accounting') || hasPermission('analytics'));
+      allow create: if tenantCreate() && hasPermission('refunds');
+      allow update, delete: if isSuper();
+    }
+    match /priceChanges/{id} {
+      allow read: if tenantRead() && (hasPermission('pricing') || hasPermission('products'));
+      allow create: if tenantCreate() && (hasPermission('pricing') || hasPermission('products'));
+      allow update, delete: if isSuper();
+    }
+    match /heldSales/{id} {
+      allow read: if tenantRead() && resource.data.ownerUid == request.auth.uid;
+      allow create: if tenantCreate() && hasPermission('sales')
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if tenantUpdate() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid && hasPermission('sales');
+      allow delete: if tenantRead() && resource.data.ownerUid == request.auth.uid;
+    }
+    match /categories/{id} {
+      allow read: if tenantRead();
+      allow create: if tenantCreate() && hasPermission('settings');
+      allow update: if tenantUpdate() && hasPermission('settings');
+      allow delete: if tenantRead() && hasPermission('settings');
+    }
+    match /shops/{id} {
+      allow read: if tenantRead();
+      allow create: if tenantCreate() && hasPermission('settings');
+      allow update: if tenantUpdate() && hasPermission('settings');
+      allow delete: if tenantRead() && hasPermission('settings');
+    }
+    match /settings/{id} {
+      allow get: if signedIn() && (!exists(/databases/$(database)/documents/settings/$(id))
+        || tenantRead());
+      allow list: if tenantRead();
+      allow create: if tenantCreate() && hasPermission('settings');
+      allow update: if tenantUpdate() && hasPermission('settings');
+      allow delete: if tenantRead() && hasPermission('settings');
+    }
   }
 }

@@ -100,6 +100,8 @@ h3{color:var(--navy);margin:0 0 8px}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:16px}
 .stat{background:#fff;border:1px solid var(--line);border-left:3px solid var(--blue);border-radius:3px;padding:16px 18px 14px;min-height:96px}
 .stat.p{border-left-color:var(--pink)}
+.stat.secured{border-left-color:var(--amber);background:#fffaf0}
+.stat.secured b{font:600 19px Inter;color:var(--amber)}
 .stat small{display:block;font-size:12px;color:var(--mute)}
 .stat b{display:block;font:700 28px/1.25 var(--serif);color:var(--navy);margin:4px 0 2px}
 .stat em{font-style:normal;font-size:11px;color:var(--mute)}
@@ -127,7 +129,7 @@ h3{color:var(--navy);margin:0 0 8px}
 @media(max-width:480px){.stats{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 /* packs, settings rules, staff view */
-.staff .adm{display:none!important}
+
 #packRows,#csRules{grid-column:1/-1;display:grid;gap:8px}
 .packrow{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr auto;gap:8px;align-items:center}
 .rulerow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -176,13 +178,16 @@ th[data-k]:hover{color:var(--navy)}
 .card>h4{margin:0;padding:14px 16px;font:500 12px var(--mono);letter-spacing:.08em;color:#4a3a8a;border-bottom:1px solid var(--line)}
 .card.tbl>.empty{padding:16px}
 /* transactions (superadmin) and copy-price button */
-.nosa .sa{display:none!important}
 #txSum{margin-bottom:16px}
 .cpy{margin-left:8px;padding:2px 9px;border:1px solid var(--line);border-radius:99px;background:#fff;color:var(--blue);font:600 11px/1.5 Inter;cursor:pointer;vertical-align:middle}
 .cpy:hover{background:#f3f4f8;border-color:var(--blue)}
 .cpy.done{color:var(--green);border-color:var(--green)}
 /* staff accounts tab: superadmin only */
 body:not(.super) .sup{display:none!important}   
+.checkline{display:flex;align-items:center;gap:8px}
+.checkline input[type=checkbox]{width:auto;margin:0}
+.dash-tools{display:flex;justify-content:flex-end;margin-bottom:10px}
+.dash-tools .btn{min-height:34px}
 /* sales */
 #slCart input{width:110px;padding:6px 8px}
 #slCart input.c_q{width:80px}

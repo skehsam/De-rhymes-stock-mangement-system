@@ -26,23 +26,25 @@
       <img src="logo.png" alt="" onerror="this.style.display='none'">
       <div><b>De Rhymes</b><span>STOCK CONSOLE</span></div>
     </div>
-    <button id="newProd" class="newbtn">+ New product</button>
-    <label class="shopsw"><select id="shopSel" aria-label="Shop"></select></label>
+    <button id="newProd" class="newbtn" data-perm="stockin">+ New product</button>
+    <label class="shopsw"><small>Supermarket</small><select id="supermarketSel" aria-label="Supermarket"></select></label>
+    <label class="shopsw"><small>Branch</small><select id="shopSel" aria-label="Branch"></select></label>
     <nav>
       <div class="grp">Daily use</div>
-      <button data-v="dashboard">Dashboard</button>
-      <button data-v="sales">Sales</button>
-      <button data-v="stockin">Receive stock</button>
-      <button data-v="stockout">Stock out</button>
-      <button data-v="products">Products<span class="badge bad" id="bLow" hidden></span></button>
+      <button data-v="dashboard" data-perm="dashboard">Dashboard</button>
+      <button data-v="sales" data-perm="sales">Sales</button>
+      <button data-v="stockin" data-perm="stockin">Receive stock</button>
+      <button data-v="stockout" data-perm="stockout">Stock out</button>
+      <button data-v="products" data-perm="products">Products<span class="badge bad" id="bLow" hidden></span></button>
       <div class="grp">Records</div>
-      <button data-v="movements">Movements</button>
-      <button data-v="transactions" class="sa">Transactions</button>
-      <button data-v="expiry">Batches &amp; expiry<span class="badge bad" id="bExp" hidden></span></button>
+      <button data-v="movements" data-perm="movements">Movements</button>
+      <button data-v="transactions" data-perm="transactions">Transactions</button>
+      <button data-v="expiry" data-perm="expiry">Batches &amp; expiry<span class="badge bad" id="bExp" hidden></span></button>
       <div class="grp">Tools</div>
-      <button data-v="pricing">Pricing calculator</button>
-      <button data-v="analytics" class="adm">Analytics</button>
-      <button data-v="settings" class="adm">Settings</button>
+      <button data-v="pricing" data-perm="pricing">Pricing calculator</button>
+      <button data-v="analytics" data-perm="analytics">Analytics</button>
+      <button data-v="settings" data-perm="settings">Branches &amp; settings</button>
+      <button data-v="accounting" data-perm="accounting">Accounting</button>
       <button data-v="staff" class="sup">Staff accounts</button>
     </nav>
     <div class="me"><b id="meName"></b><span>Signed in</span><button id="bioToggle" class="out" style="margin-bottom:8px" hidden></button><button id="logout" class="out">Sign out</button></div>
@@ -54,7 +56,7 @@
       <div class="ttl"><h2 id="title"></h2><p id="sub"></p></div>
       <span id="net" class="net" hidden></span>
       <div class="actions">
-        <button class="btn" data-go="stockin">+ Stock in</button>
+        <button class="btn" data-go="stockin" data-perm="stockin">+ Stock in</button>
       </div>
     </header>
 
@@ -85,6 +87,8 @@
 
         <div class="sub" id="priceBox">
           <h3>Selling prices <small>(type them in yourself, or leave empty and set them later in the Pricing calculator)</small></h3>
+          <label class="checkline"><input type="checkbox" id="p_autoPrice"> Apply category pricing automatically</label>
+          <small id="p_autoHint" class="hint"></small>
           <label>Retail price per base unit (₦)<input id="p_price" type="number" min="0" step="0.01"></label>
           <label>Wholesale price per base unit (₦)<input id="p_wprice" type="number" min="0" step="0.01"></label>
           <label>Product discount type<select id="p_discountType"><option value="">No product discount</option><option value="percent">Percentage off</option><option value="fixed">Fixed amount off per sold unit</option></select></label>
@@ -112,7 +116,7 @@
       </form>
 
       <div class="card stock-import">
-        <h3>Import items from CSV or Excel <small>Retail Price and Wholesale Price are imported as their respective selling prices. Unit cost is optional; if omitted, it remains unchanged for existing products and defaults to zero for new products. Leave units per pack blank to skip that pack price while still importing the product. Select all valid rows to add or replace the full list at once. Existing products require confirmation and keep their current stock and batch history. Category and base unit are optional; items without a category are available in all shops.</small></h3>
+        <h3>Import items from CSV or Excel <small>Retail Price and Wholesale Price are imported as their respective selling prices. Unit cost is optional; if omitted, it remains unchanged for existing products and defaults to zero for new products. Leave units per pack blank to skip that pack price while still importing the product. Select all valid rows to add or replace the full list at once. Existing products require confirmation and keep their current stock and batch history. Category and base unit are optional; items without a category are available in all branches.</small></h3>
         <label>CSV or Excel file<input id="inImportFile" type="file" accept=".csv,.xlsx,.xls"></label>
         <p id="inImportStatus" class="hint" role="status"></p>
         <div id="inImportColumns" class="import-columns"></div>
@@ -148,10 +152,10 @@
       <div id="slBar" class="slbar">
         <button type="button" id="slFs" class="slb" title="Full screen"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><span id="slFsT">Full screen</span></button>
         <span class="sp"></span>
-        <button type="button" class="slb on" data-t="pos" title="New sale"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="20" r="1"/><circle cx="18" cy="20" r="1"/><path d="M2 3h3l3 12h10l3-9H6"/></svg><span>Sell</span></button>
-        <button type="button" class="slb" data-t="rv" title="Receipts"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9V3h12v6"/><rect x="6" y="14" width="12" height="7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/></svg><span>Receipts</span></button>
-        <button type="button" class="slb" data-t="sr" title="Sales report"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15v3M12 10v8M17 6v12"/></svg><span>Sales</span></button>
-        <button type="button" class="slb adm" data-t="rf" title="Returns and refunds"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/></svg><span>Returns</span></button>
+        <button type="button" class="slb on" data-t="pos" data-perm="sales" title="New sale"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="20" r="1"/><circle cx="18" cy="20" r="1"/><path d="M2 3h3l3 12h10l3-9H6"/></svg><span>Sell</span></button>
+        <button type="button" class="slb" data-t="rv" data-perm="sales_report" title="Receipts"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9V3h12v6"/><rect x="6" y="14" width="12" height="7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/></svg><span>Receipts</span></button>
+        <button type="button" class="slb" data-t="sr" data-perm="sales_report" title="Sales report"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15v3M12 10v8M17 6v12"/></svg><span>Sales</span></button>
+        <button type="button" class="slb" data-t="rf" data-perm="refunds" title="Returns and refunds"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/></svg><span>Returns</span></button>
       </div>
       <div id="slPos">
       <button type="button" id="slHeldToggle" class="btn ghost held-toggle" aria-expanded="false" aria-controls="slHeld">Held sales <span id="slHeldCount" class="held-count">0</span></button>
@@ -242,11 +246,18 @@
     <section id="expiry"></section>
 
     <section id="settings">
+      <div id="supermarketSettings" hidden>
+        <form id="supermarketForm" class="card grid">
+          <label>New supermarket name<input id="supermarketName" required placeholder="e.g. De Rhymes Mart"></label>
+          <div class="row"><button class="btn" id="supermarketSave">Add supermarket</button></div>
+        </form>
+        <div id="supermarketList" class="card tbl"></div>
+      </div>
       <form id="shForm" class="card grid">
         <input type="hidden" id="sh_id">
-        <label>Shop / checkpoint name<input id="sh_name" required placeholder="e.g. Cosmetics Shop"></label>
-        <div class="sub"><h3>Categories in this shop <small>(only ticked categories show in this shop's products, stock and sales. The same category can be ticked in more than one shop)</small></h3><div id="shCatList" class="chks"></div></div>
-        <div class="row"><button class="btn" id="shSave">Save shop</button><button type="button" id="shReset" class="btn ghost">Clear</button></div>
+        <label>Branch name<input id="sh_name" required placeholder="e.g. Cosmetics Shop"></label>
+        <div class="sub"><h3>Categories in this branch <small>(only ticked categories show in this branch's products, stock and sales. The same category can be ticked in more than one branch)</small></h3><div id="shCatList" class="chks"></div></div>
+        <div class="row"><button class="btn" id="shSave">Save branch</button><button type="button" id="shReset" class="btn ghost">Clear</button></div>
       </form>
       <div id="shList" class="card tbl"></div>
       <form id="rcForm" class="card grid">
@@ -267,13 +278,13 @@
           <label><input type="checkbox" id="rc_by"> Served by</label>
           <label><input type="checkbox" id="rc_note"> Sale note</label>
         </div>
-        <div class="row"><button class="btn" id="rcSave">Save receipt template</button><button type="button" id="rcDef" class="btn ghost">Reset to default</button><button type="button" id="rcDel" class="btn ghost" hidden>Remove this shop's template</button></div>
+        <div class="row"><button class="btn" id="rcSave">Save receipt template</button><button type="button" id="rcDef" class="btn ghost">Reset to default</button><button type="button" id="rcDel" class="btn ghost" hidden>Remove this branch's template</button></div>
         <div class="rcprev"><small class="hint">Live preview (sample data)</small><iframe id="rcPrev" title="Receipt preview"></iframe></div>
       </form>
       <form id="csForm" class="card grid">
         <input type="hidden" id="cs_id">
         <label>Category name<input id="cs_name" required></label>
-        <div style="grid-column:1/-1;display:grid;gap:6px"><span style="font-weight:500;font-size:13px">Shops <small style="font-weight:400;color:var(--mute)">tick every shop that sells this category</small></span><div id="cs_shops" class="chks"></div></div>
+        <div style="grid-column:1/-1;display:grid;gap:6px"><span style="font-weight:500;font-size:13px">Branches <small style="font-weight:400;color:var(--mute)">tick every branch that sells this category</small></span><div id="cs_shops" class="chks"></div></div>
         <label>Default retail markup (%) <small>used when no rule below matches</small><input id="cs_def" type="number" min="0" step="0.01"></label>
         <label>Default wholesale markup (%) <small>used when no rule below matches</small><input id="cs_dw" type="number" min="0" step="0.01"></label>
         <label>Category discount type<select id="cs_discountType"><option value="">No category discount</option><option value="percent">Percentage off</option><option value="fixed">Fixed amount off per sold unit</option></select></label>
@@ -290,14 +301,26 @@
       <div id="csList" class="card tbl"></div>
     </section>
 
+    <section id="accounting">
+      <div class="card grid">
+        <label>From<input type="date" id="ac_from"></label>
+        <label>To<input type="date" id="ac_to"></label>
+        <div class="row"><button type="button" class="btn" id="ac_run">Update report</button></div>
+      </div>
+      <p class="hint" id="ac_range"></p>
+      <div id="ac_summary" class="stats"></div>
+      <div id="ac_reports" class="cols"></div>
+    </section>
+
     <section id="staff">
       <form id="stForm" class="card grid">
         <label>Full name<input id="st_name" required></label>
         <label>Username<input id="st_user" required autocapitalize="none" placeholder="e.g. amaka"></label>
         <label>Email <small>optional, leave empty if they have none</small><input id="st_email" type="email"></label>
         <input type="hidden" id="st_id"><label id="st_pwl">Password<input id="st_pw" type="text" minlength="6" required autocomplete="off"></label>
-        <label>Role<select id="st_role"><option value="staff">Staff</option><option value="admin">Admin</option></select></label>
-        <div class="sub" id="stAccess"><h3>Shop access <small>(this person only sees and sells in the ticked shops. Admins always see every shop)</small></h3><div class="chks"><label><input type="checkbox" id="st_all"> All shops</label></div><div id="stShops" class="chks"></div></div>
+        <div class="sub"><h3>Feature access <small>Choose exactly which parts of the system this account can use.</small></h3><div id="stPermissions" class="chks"></div></div>
+        <div class="sub"><h3>Supermarket access <small>Choose which supermarkets this account can open.</small></h3><div class="chks"><label><input type="checkbox" id="st_allSupermarkets"> All supermarkets</label></div><div id="stSupermarkets" class="chks"></div></div>
+        <div class="sub" id="stAccess"><h3>Branch access <small>(this person only sees and sells in the ticked branches)</small></h3><div class="chks"><label><input type="checkbox" id="st_all"> All branches</label></div><div id="stShops" class="chks"></div></div>
         <div class="row"><button class="btn" id="stSave">Create account</button><button type="button" id="stCancel" class="btn ghost" hidden>Cancel</button></div>
       </form>
       <div id="stList" class="card tbl"></div>

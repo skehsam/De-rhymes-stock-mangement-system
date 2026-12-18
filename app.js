@@ -1,10 +1,15 @@
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,signOut,createUserWithEmailAndPassword,sendPasswordResetEmail} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,writeBatch,waitForPendingWrites,collection,doc,getDoc,getDocs,query,where,orderBy,limit,onSnapshot,runTransaction,serverTimestamp,increment,Timestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,writeBatch,waitForPendingWrites,collection,doc,getDoc,getDocs,query as firestoreQuery,where,orderBy,limit,onSnapshot,runTransaction,serverTimestamp,increment,Timestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {firebaseConfig} from "./firebase-config.js";
 
 const app=initializeApp(firebaseConfig),auth=getAuth(app),db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
 const auth2=getAuth(initializeApp(firebaseConfig,"creator")); // only used to create accounts without logging the superadmin out
+const TENANT_COLLECTIONS=new Set(["categories","shops","products","batches","movements","sales","priceChanges","heldSales","refunds","settings"]);
+let supermarketId=localStorage.getItem("dr_supermarket")||"";
+const query=(base,...constraints)=>TENANT_COLLECTIONS.has(base.id)&&supermarketId
+  ?firestoreQuery(base,where("supermarketId","==",supermarketId),...constraints)
+  :firestoreQuery(base,...constraints);
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const naira=n=>new Intl.NumberFormat("en-NG",{style:"currency",currency:"NGN"}).format(n||0);
@@ -15,16 +20,45 @@ const r6=n=>Math.round(n*1e6)/1e6;
 const nowTs=()=>Timestamp.now();
 // Online changes use a transaction. Offline batches stay pending until Firestore acknowledges them.
 async function runTx(fn){
-  if(navigator.onLine)return runTransaction(db,fn);
-  const wb=writeBatch(db),t={get:r=>getDoc(r),set:(r,d)=>(wb.set(r,d),t),update:(r,d)=>(wb.update(r,d),t),delete:r=>(wb.delete(r),t)};
-  const out=await fn(t);
+  const scoped=t=>{
+    const tx={get:r=>t.get(r),set:(r,d,o)=>{t.set(r,stampTenant(r,d),o);return tx},
+      update:(r,d)=>{t.update(r,stampTenant(r,d));return tx},delete:r=>{t.delete(r);return tx}};
+    return tx
+  };
+  if(navigator.onLine)return runTransaction(db,t=>fn(scoped(t)));
+  const wb=writeBatch(db),base={get:r=>getDoc(r),set:(r,d,o)=>wb.set(r,d,o),update:(r,d)=>wb.update(r,d),delete:r=>wb.delete(r)};
+  const out=await fn(scoped(base));
   netUi(true);
   try{await wb.commit();return out}
   finally{netUi()}}
 if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
 let P=[],PA=[],B=[],ALLB=[],C=[],cur=null,user=null,role="staff",sort={k:"name",d:1},pf="all";
+const FEATURES=[
+  {id:"dashboard",label:"Dashboard"},
+  {id:"sales",label:"Sell and receipts"},
+  {id:"sales_report",label:"Sales report (Sales tab)"},
+  {id:"accounting",label:"Accounting"},
+  {id:"stockin",label:"Receive stock and add products"},
+  {id:"stockout",label:"Stock out"},
+  {id:"products",label:"View and manage products"},
+  {id:"movements",label:"Movements"},
+  {id:"transactions",label:"Transactions"},
+  {id:"expiry",label:"Batches and expiry"},
+  {id:"pricing",label:"Pricing calculator"},
+  {id:"analytics",label:"Analytics"},
+  {id:"settings",label:"Settings and branches"},
+  {id:"refunds",label:"Process refunds"}
+];
+const DEFAULT_FEATURES=["dashboard","sales","stockin","stockout","products","movements","expiry","pricing"];
+const NEW_ACCOUNT_FEATURES=["dashboard"];
+let PERMISSIONS=new Set(DEFAULT_FEATURES),hideDashboardMoney=localStorage.getItem("dr_hide_dashboard_money")==="1";
 let dashRev=0;
-let SH=[],shop=localStorage.getItem("dr_shop")||"",ACC={all:true,shops:[]};
+let SM=[],SH=[],ALLSH=[],shop="",ACC={all:true,shops:[],allSupermarkets:false,supermarkets:[]};
+const branchStorageKey=()=>`dr_branch_${supermarketId}`;
+const stampTenant=(ref,data)=>{
+  const name=ref.parent?.id;
+  return name&&TENANT_COLLECTIONS.has(name)&&supermarketId&&!data.supermarketId?{...data,supermarketId}:data
+};
 let heldSales=[],heldSalesUnsub=null,heldSalesLoading=false,heldSalesError="";
 let inventoryUnsubs=[],inventoryLive=false,inventoryReadyCancel=null,catalogDataReady=false;
 let SV={rv:{el:"slRv",rows:[],shown:[],req:0,built:0,unsub:null},sr:{el:"slSr",rows:[],shown:[],req:0,built:0,unsub:null,rfUnsub:null,rf:[]}};
@@ -38,13 +72,19 @@ const shopIdsOf=c=>Array.isArray(c?.shopIds)?c.shopIds:(c?.shopId?[c.shopId]:[])
 const inShop=(c,id)=>shopIdsOf(c).includes(id);
 const isAdmin=()=>["admin","superadmin"].includes(role);
 const isSuper=()=>role==="superadmin";
-// shops this login may open: admins see all; staff only the shops ticked on their account (accounts made before shop access existed keep all shops until edited)
+const canFeature=id=>id==="dashboard"||isSuper()||PERMISSIONS.has(id);
+const allowedSupermarkets=()=>isSuper()||ACC.allSupermarkets?SM:SM.filter(s=>ACC.supermarkets.includes(s.id));
+function updateFeatureNav(){
+  document.querySelectorAll("[data-perm]").forEach(b=>{b.hidden=!canFeature(b.dataset.perm)})
+  const salesNav=document.querySelector('aside nav button[data-v="sales"]');
+  if(salesNav)salesNav.hidden=!(canFeature("sales")||canFeature("sales_report")||canFeature("refunds"))
+}
+// Branch access is independent from feature access.
 const allowedShops=()=>isAdmin()||ACC.all?SH:SH.filter(s=>ACC.shops.includes(s.id));
-// does a record of this shop belong in the current view? With no shop picked only admins (or a system with no shops) see everything
-const inScope=sid=>shop?(sid===shop||(!sid&&isAdmin())):(isAdmin()||!SH.length);
-const rfScope=x=>shop?(x.shopId?x.shopId===shop:(x.items||[]).some(i=>prodOf(i.productId))):(isAdmin()||!SH.length);
-const titles={dashboard:"Dashboard",products:"Products",stockin:"Receive stock",stockout:"Stock out",movements:"Movements",pricing:"Pricing calculator",expiry:"Batches and expiry",settings:"Settings",product:"Product details",transactions:"Transactions",staff:"Staff accounts",sales:"Sales",analytics:"Analytics"};
-const subs={dashboard:"Today's stock position at a glance.",products:"Search, edit and archive the products you sell.",stockin:"Add a new product, or receive a new batch of an existing one.",stockout:"Record sales, damages, losses and corrections.",movements:"Every stock change, newest first.",pricing:"Work out selling prices from cost, markup, margin or category rules.",expiry:"Track batches and what is close to expiring.",settings:"Categories, markup rules and expiry reminders.",product:"Everything about this product in one place.",transactions:"Search any day, week or month and export it as a CSV file.",staff:"Create and manage staff logins.",sales:"Sell products, set prices and discounts. Stock is deducted automatically.",analytics:"How fast products sell, what earns the most, and where you lose money."};
+const inScope=sid=>shop?(sid===shop||(!sid&&(isAdmin()||ACC.all))):(isAdmin()||ACC.all||!SH.length);
+const rfScope=x=>shop?(x.shopId?x.shopId===shop:(x.items||[]).some(i=>prodOf(i.productId))):(isAdmin()||ACC.all||!SH.length);
+const titles={dashboard:"Dashboard",products:"Products",stockin:"Receive stock",stockout:"Stock out",movements:"Movements",pricing:"Pricing calculator",expiry:"Batches and expiry",settings:"Settings",product:"Product details",transactions:"Transactions",staff:"Staff accounts",sales:"Sales",accounting:"Accounting",analytics:"Analytics"};
+const subs={dashboard:"Today's stock position at a glance.",products:"Search, edit and archive the products you sell.",stockin:"Add a new product, or receive a new batch of an existing one.",stockout:"Record sales, damages, losses and corrections.",movements:"Every stock change, newest first.",pricing:"Work out selling prices from cost, markup, margin or category rules.",expiry:"Track batches and what is close to expiring.",settings:"Manage supermarkets, branches, categories, markup rules and expiry reminders.",product:"Everything about this product in one place.",transactions:"Search any day, week or month and export it as a CSV file.",staff:"Create accounts and choose their feature access.",sales:"Sell products, view receipts and review sales.",accounting:"Compare revenue, cost and profit by supermarket, branch and salesperson.",analytics:"How fast products sell, what earns the most, and where you lose money."};
 
 function toast(m,bad){const t=$("toast");t.textContent=m;t.className="show"+(bad?" bad":"");setTimeout(()=>t.className="",bad?5000:3000)}
 document.addEventListener("click",async e=>{const b=e.target.closest(".cpy");if(!b)return;e.preventDefault();e.stopPropagation();
@@ -69,6 +109,64 @@ function applyTheme(theme,persist=false){
 applyTheme(document.documentElement.dataset.theme);
 $("themeToggle").onclick=()=>applyTheme(document.documentElement.dataset.theme==="dark"?"light":"dark",true);
 
+async function migrateLegacyRecords(defaultId){
+  for(const name of TENANT_COLLECTIONS){
+    const snapshot=await getDocs(collection(db,name));
+    for(let i=0;i<snapshot.docs.length;i+=450){
+      const batch=writeBatch(db);
+      snapshot.docs.slice(i,i+450).filter(d=>!d.data().supermarketId)
+        .forEach(d=>batch.update(d.ref,{supermarketId:defaultId}));
+      if(snapshot.docs.slice(i,i+450).some(d=>!d.data().supermarketId))await batch.commit()
+    }
+  }
+  const users=await getDocs(collection(db,"users"));
+  for(let i=0;i<users.docs.length;i+=450){
+    const batch=writeBatch(db),rows=users.docs.slice(i,i+450).filter(d=>{
+      const data=d.data();
+      return data.role==="superadmin"?data.allSupermarkets!==true:!Array.isArray(data.supermarkets)
+    });
+    rows.forEach(d=>batch.update(d.ref,d.data().role==="superadmin"
+      ?{allSupermarkets:true}:{supermarkets:[defaultId],allSupermarkets:false}));
+    if(rows.length)await batch.commit()
+  }
+}
+async function initializeSupermarkets(profile){
+  let snapshot=await getDocs(collection(db,"supermarkets"));
+  let defaultDoc=snapshot.docs.find(d=>d.id==="default");
+  if(!defaultDoc){
+    if(!isSuper())throw new Error("The account owner must create the default supermarket first.");
+    await runTx(t=>t.set(doc(db,"supermarkets","default"),{
+      name:"De Rhymes",isDefault:true,migrationComplete:false,createdAt:serverTimestamp()
+    }));
+    snapshot=await getDocs(collection(db,"supermarkets"));
+    defaultDoc=snapshot.docs.find(d=>d.id==="default")
+  }
+  if(!defaultDoc)throw new Error("Could not initialize the default supermarket.");
+  if(!defaultDoc.data().migrationComplete){
+    if(!isSuper())throw new Error("The account owner must sign in once to move existing records into De Rhymes.");
+    await migrateLegacyRecords(defaultDoc.id);
+    await runTx(t=>t.update(doc(db,"supermarkets",defaultDoc.id),{migrationComplete:true,updatedAt:serverTimestamp()}));
+    snapshot=await getDocs(collection(db,"supermarkets"));
+  }
+  SM=snapshot.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  const memberships=Array.isArray(profile.supermarkets)?profile.supermarkets:["default"];
+  const allSupermarkets=isSuper()||profile.allSupermarkets===true;
+  const allowed=allSupermarkets?SM:SM.filter(s=>memberships.includes(s.id));
+  if(!allowed.length)throw new Error("No supermarket has been assigned to your account. Ask the account owner.");
+  ACC={
+    all:isAdmin()||profile.allShops===true||!Array.isArray(profile.shops),
+    shops:Array.isArray(profile.shops)?profile.shops:[],
+    allSupermarkets,
+    supermarkets:memberships
+  };
+  supermarketId=allowed.some(s=>s.id===localStorage.getItem("dr_supermarket"))
+    ?localStorage.getItem("dr_supermarket")
+    :(allowed.some(s=>s.id==="default")?"default":allowed[0].id);
+  localStorage.setItem("dr_supermarket",supermarketId);
+  shop=localStorage.getItem(branchStorageKey())||(supermarketId==="default"?localStorage.getItem("dr_shop"):"")||"";
+  if(shop)localStorage.setItem(branchStorageKey(),shop)
+}
+
 // ---- auth
 $("loginForm").onsubmit=async e=>{e.preventDefault();$("loginErr").textContent="";
   try{let id=$("email").value.trim();
@@ -85,10 +183,14 @@ onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!
   if(u){$("meName").textContent=u.email;
     try{const r=await getDoc(doc(db,"users",u.uid)),d=r.exists()?r.data():{};
       if(d.active===false){$("loginErr").textContent="This account has been deactivated.";await signOut(auth);return}
-      role=d.role||"staff";ACC={all:d.allShops===true||!Array.isArray(d.shops),shops:Array.isArray(d.shops)?d.shops:[]};$("meName").textContent=d.name||d.username||u.email;
+      role=d.role||"custom";
+      PERMISSIONS=new Set(Array.isArray(d.permissions)?d.permissions:role==="admin"?FEATURES.map(f=>f.id):DEFAULT_FEATURES);
+      $("meName").textContent=d.name||d.username||u.email;
       document.body.classList.toggle("staff",!isAdmin());
       document.body.classList.toggle("nosa",!isSuper());
       document.body.classList.toggle("super",isSuper());
+      updateFeatureNav();
+      await initializeSupermarkets(d);
       startHeldSalesSync(u.uid);
       const inventoryReady=startInventorySync();
       await Promise.all([load(),rcLoad(),inventoryReady]);
@@ -118,32 +220,83 @@ function ruleMarkup(cat,cost){if(!cat)return null;
   for(const r of cat.rules||[])if(TEST[r.op]?.(cost,Number(r.value)))return{retail:n(r.markup),wholesale:n(r.wholesale)};
   const d={retail:n(cat.defaultMarkup),wholesale:n(cat.defaultWholesale)};
   return d.retail==null&&d.wholesale==null?null:d}
+function automaticProductPricing(){
+  const costInput=$("ns_c").value.trim(),rawQty=$("ns_q").value.trim();
+  const purchaseCost=Number(costInput),extra=num("ns_x");
+  if(!costInput||!Number.isFinite(purchaseCost)||purchaseCost<=0)throw new Error("Enter a valid unit cost to apply category pricing.");
+  const packs=[{name:$("p_unit").value.trim()||"unit",qty:1},...readPacks(false)];
+  const pack=packs[Number($("ns_u").value)]||packs[0],qty=rawQty===""?0:Number(rawQty);
+  if(!Number.isFinite(qty)||qty<0)throw new Error("Enter a valid opening quantity.");
+  if(!Number.isFinite(extra)||extra<0)throw new Error("Enter valid extra costs.");
+  if(qty===0&&extra>0)throw new Error("Enter an opening quantity to include extra costs in automatic pricing.");
+  const units=qty>0?r6(qty*pack.qty):0;
+  const cost=Math.round((qty>0?(purchaseCost*qty+extra)/units:purchaseCost/pack.qty)*100)/100;
+  if(!Number.isFinite(cost)||cost<=0)throw new Error("The unit cost must be greater than zero.");
+  const cat=C.find(c=>c.name===$("p_category").value),markup=ruleMarkup(cat,cost);
+  if(!markup||markup.retail==null)throw new Error(`No retail category markup rule matches at ${naira(cost)}. Add a matching rule in Settings.`);
+  const roundUp=n=>Math.ceil(n-1e-9);
+  return{
+    cost,
+    price:roundUp(cost*(1+markup.retail/100)),
+    wholesalePrice:markup.wholesale==null?null:roundUp(cost*(1+markup.wholesale/100)),
+    packs:readPacks(false).map(p=>{
+      const{wholesale,...packData}=p;
+      return{...packData,price:roundUp(cost*p.qty*(1+markup.retail/100)),
+        ...(markup.wholesale==null?{}:{wholesale:roundUp(cost*p.qty*(1+markup.wholesale/100))})}
+    })
+  }
+}
+function updateAutomaticProductPricing(){
+  const enabled=$("p_autoPrice").checked;
+  $("p_price").disabled=enabled;$("p_wprice").disabled=enabled;
+  document.querySelectorAll("#packRows .pk_p,#packRows .pk_w").forEach(i=>i.disabled=enabled);
+  if(!enabled){$("p_autoHint").textContent="";return}
+  try{
+    const prices=automaticProductPricing();
+    $("p_price").value=prices.price;
+    $("p_wprice").value=prices.wholesalePrice??"";
+    let packIndex=0;
+    document.querySelectorAll("#packRows .packrow").forEach(row=>{
+      const name=row.querySelector(".pk_n").value.trim(),qty=Number(row.querySelector(".pk_q").value);
+      if(!name||!(qty>0))return;
+      const pack=prices.packs[packIndex++];
+      if(!pack)return;
+      row.querySelector(".pk_p").value=pack.price;
+      row.querySelector(".pk_w").value=pack.wholesale??"";
+    });
+    $("p_autoHint").textContent=`Prices use the category markup at ${naira(prices.cost)} unit cost.`;
+  }catch(e){
+    $("p_price").value="";$("p_wprice").value="";
+    document.querySelectorAll("#packRows .pk_p,#packRows .pk_w").forEach(i=>{i.value=""});
+    $("p_autoHint").textContent=e.message;
+  }
+}
 
 // ---- data
 function applyInventoryData(){
   if(!catalogDataReady)return;
   const okShops=allowedShops();
-  if(shop&&!okShops.some(x=>x.id===shop)){shop="";localStorage.removeItem("dr_shop")}
-  if(!isAdmin()&&!shop&&okShops.length){shop=okShops[0].id;localStorage.setItem("dr_shop",shop)}
-  const noAccess=!isAdmin()&&SH.length>0&&!shop;
+  if(shop&&!okShops.some(x=>x.id===shop)){shop="";localStorage.removeItem(branchStorageKey())}
+  if(!isAdmin()&&!ACC.all&&!shop&&okShops.length){shop=okShops[0].id;localStorage.setItem(branchStorageKey(),shop)}
+  const noAccess=!isAdmin()&&!ACC.all&&SH.length>0&&!shop;
   const names=new Set(C.filter(x=>!shop||inShop(x,shop)).map(x=>x.name));
   P=noAccess?[]:PA.filter(x=>!shop||names.has(x.category)||!x.category);
   const ids=new Set(P.map(x=>x.id));
   B=ALLB.filter(x=>ids.has(x.productId));
-  shopUi();fillCats($("p_category").value);badges();
+  supermarketUi();shopUi();fillCats($("p_category").value);badges();
   refreshStockViews()
 }
 async function load(){
   let p,b,c,s;
-  if(inventoryLive)[c,s]=await Promise.all([getDocs(collection(db,"categories")),getDocs(collection(db,"shops"))]);
-  else[p,b,c,s]=await Promise.all([getDocs(collection(db,"products")),getDocs(collection(db,"batches")),getDocs(collection(db,"categories")),getDocs(collection(db,"shops"))]);
+  if(inventoryLive)[c,s]=await Promise.all([getDocs(query(collection(db,"categories"))),getDocs(query(collection(db,"shops")))]);
+  else[p,b,c,s]=await Promise.all([getDocs(query(collection(db,"products"))),getDocs(query(collection(db,"batches"))),getDocs(query(collection(db,"categories"))),getDocs(query(collection(db,"shops")))]);
   SH=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
   C=c.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
   if(p)PA=p.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);
   if(b)ALLB=b.docs.map(d=>({id:d.id,...d.data()}));
   catalogDataReady=true;
   applyInventoryData();
-  if(!isAdmin()&&SH.length&&!shop)toast("No shop has been assigned to your account. Ask the superadmin.",true)
+  if(!isAdmin()&&!ACC.all&&SH.length&&!shop)toast("No branch has been assigned to your account. Ask the account owner.",true)
 }
 function stopInventorySync(){
   inventoryUnsubs.forEach(unsub=>unsub());inventoryUnsubs=[];inventoryLive=false;
@@ -165,11 +318,11 @@ function startInventorySync(){
     if(!settled){settled=true;inventoryReadyCancel=null;rejectReady(error)}
   };
   inventoryUnsubs=[
-    onSnapshot(collection(db,"products"),snapshot=>{
-      PA=snapshot.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);applyInventoryData();markReady()
+    onSnapshot(query(collection(db,"products")),snapshot=>{
+      PA=snapshot.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);applyInventoryData();markReady("products")
     },error=>fail("product",error)),
-    onSnapshot(collection(db,"batches"),snapshot=>{
-      ALLB=snapshot.docs.map(d=>({id:d.id,...d.data()}));applyInventoryData();markReady()
+    onSnapshot(query(collection(db,"batches")),snapshot=>{
+      ALLB=snapshot.docs.map(d=>({id:d.id,...d.data()}));applyInventoryData();markReady("batches")
     },error=>fail("batch",error))
   ]
   return ready
@@ -198,49 +351,80 @@ function fillCats(keep,extra){
 
 // ---- nav
 function show(v){
-  if(v==="settings"&&!isAdmin()){toast("Only admins can open Settings.",true);v="dashboard"}
-  if(v==="analytics"&&!isAdmin()){toast("Only admins can open Analytics.",true);v="dashboard"}
-  if(v==="staff"&&!isSuper()){toast("Only the superadmin can open Staff accounts.",true);v="dashboard"}
-  if(v==="transactions"&&!isSuper()){toast("Only the superadmin can open Transactions.",true);v="dashboard"}
+  const feature=v==="product"?"products":v;
+  const allowed=v==="stockin"?(canFeature("stockin")||canFeature("products"))
+    :v==="sales"?(canFeature("sales")||canFeature("sales_report")||canFeature("refunds")):canFeature(feature);
+  if(v!=="staff"&&!allowed){toast("You do not have access to that feature.",true);v="dashboard"}
+  if(v==="staff"&&!isSuper()){toast("Only the account owner can manage accounts.",true);v="dashboard"}
   if(v!=="sales")slFsOff();
   document.querySelectorAll("main>section").forEach(s=>s.classList.toggle("on",s.id===v));
   document.querySelectorAll("aside nav button").forEach(b=>b.classList.toggle("on",b.dataset.v===(v==="product"?"products":v)));
   $("title").textContent=titles[v];$("sub").textContent=subs[v];$("side").classList.remove("open");
-  ({dashboard:dash,products:prodTable,product:prodDetail,movements:moves,transactions:txView,expiry:expiry,pricing:calc,settings:settingsView,staff:staffView,sales:salesView,analytics:anView})[v]?.()}
+  ({dashboard:dash,products:prodTable,product:prodDetail,movements:moves,transactions:txView,expiry:expiry,pricing:calc,settings:settingsView,staff:staffView,sales:salesView,accounting:accountingView,analytics:anView})[v]?.()}
 const go=async v=>{try{await load()}catch(e){toast("Could not refresh data.",true)}show(v)};
-// ---- shops
-function shopUi(){$("shopSel").innerHTML=(isAdmin()?'<option value="">All shops</option>':"")+allowedShops().map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");$("shopSel").value=shop}
-$("shopSel").onchange=()=>{shop=$("shopSel").value;localStorage.setItem("dr_shop",shop);
-  if(CART.length&&!confirm("Changing shop clears the current cart. Continue?")){$("shopSel").value=shop=localStorage.getItem("dr_shop")||"";return}
+// ---- supermarkets and branches
+function supermarketUi(){
+  const allowed=allowedSupermarkets();
+  $("supermarketSel").innerHTML=allowed.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  $("supermarketSel").value=supermarketId
+}
+function shopUi(){$("shopSel").innerHTML=((isAdmin()||ACC.all)?'<option value="">All branches</option>':"")+allowedShops().map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");$("shopSel").value=shop}
+$("supermarketSel").onchange=async()=>{
+  const next=$("supermarketSel").value;
+  if(!allowedSupermarkets().some(s=>s.id===next)||next===supermarketId)return;
+  if(CART.length&&!confirm("Changing supermarket clears the current cart. Continue?")){$("supermarketSel").value=supermarketId;return}
+  const view=document.querySelector("main>section.on")?.id||"dashboard",previousId=supermarketId,previousShop=shop,previousCart=[...CART];
+  supermarketId=next;localStorage.setItem("dr_supermarket",supermarketId);shop=localStorage.getItem(branchStorageKey())||"";CART=[];
+  stopInventorySync();stopSalesListeners();heldSalesUnsub?.();heldSalesUnsub=null;
+  catalogDataReady=false;
+  const ready=startInventorySync();
+  try{
+    await Promise.all([load(),rcLoad(),ready]);
+    startHeldSalesSync(user.uid);
+    show(view)
+  }catch(e){
+    console.error(e);stopInventorySync();stopSalesListeners();heldSalesUnsub?.();heldSalesUnsub=null;
+    supermarketId=previousId;localStorage.setItem("dr_supermarket",supermarketId);shop=previousShop;
+    localStorage.setItem(branchStorageKey(),shop);CART=previousCart;catalogDataReady=false;
+    const restoreReady=startInventorySync();
+    try{await Promise.all([load(),rcLoad(),restoreReady]);startHeldSalesSync(user.uid);show(view);slCartDraw()}
+    catch(restoreError){console.error(restoreError);toast("Could not switch or restore the supermarket data. Refresh and check your connection and permissions.",true);return}
+    toast("Could not switch supermarket. Your previous supermarket and cart were restored.",true)
+  }
+};
+$("shopSel").onchange=()=>{const next=$("shopSel").value;
+  if(next===shop)return;
+  if(CART.length&&!confirm("Changing branch clears the current cart. Continue?")){$("shopSel").value=shop;return}
+  shop=next;localStorage.setItem(branchStorageKey(),shop);
   CART=[];
   const v=document.querySelector("main>section.on")?.id||"dashboard";go(v==="product"?"products":v)};
-const shCatDraw=on=>{on=new Set(on);$("shCatList").innerHTML=C.length?C.map(c=>`<label><input type="checkbox" class="sh_c" value="${c.id}"${on.has(c.id)?" checked":""}> ${esc(c.name)}</label>`).join(""):'<small class="hint">No categories yet. Add them below, then edit this shop to tick them.</small>'};
+const shCatDraw=on=>{on=new Set(on);$("shCatList").innerHTML=C.length?C.map(c=>`<label><input type="checkbox" class="sh_c" value="${c.id}"${on.has(c.id)?" checked":""}> ${esc(c.name)}</label>`).join(""):'<small class="hint">No categories yet. Add them below, then edit this branch to tick them.</small>'};
 const csSel=()=>[...document.querySelectorAll("#cs_shops input:checked")].map(i=>i.value);
-const csShopsDraw=on=>{on=new Set(on);$("cs_shops").innerHTML=SH.length?SH.map(s=>`<label><input type="checkbox" value="${s.id}"${on.has(s.id)?" checked":""}> ${esc(s.name)}</label>`).join(""):'<small class="hint">No shops yet. Create a shop first.</small>'};
+const csShopsDraw=on=>{on=new Set(on);$("cs_shops").innerHTML=SH.length?SH.map(s=>`<label><input type="checkbox" value="${s.id}"${on.has(s.id)?" checked":""}> ${esc(s.name)}</label>`).join(""):'<small class="hint">No branches yet. Create a branch first.</small>'};
 function shopsView(){
   const sid=$("sh_id").value;
   shCatDraw(sid?C.filter(c=>inShop(c,sid)).map(c=>c.id):[...document.querySelectorAll("#shCatList input:checked")].map(i=>i.value));
   csShopsDraw(csSel());
-  $("shList").innerHTML=SH.length?"<table><tr><th>Shop</th><th>Categories</th><th></th></tr>"+SH.map(s=>`<tr><td>${esc(s.name)}</td><td style="white-space:normal">${esc(C.filter(c=>inShop(c,s.id)).map(c=>c.name).join(", ")||"None yet")}</td><td><button class="btn sm ghost" data-she="${s.id}">Edit</button> <button class="btn sm ghost" data-shd="${s.id}">Delete</button></td></tr>`).join("")+"</table>":'<p class="empty">No shops yet. Create your first one above, then tick the categories it sells.</p>'}
+  $("shList").innerHTML=SH.length?"<table><tr><th>Branch</th><th>Categories</th><th></th></tr>"+SH.map(s=>`<tr><td>${esc(s.name)}</td><td style="white-space:normal">${esc(C.filter(c=>inShop(c,s.id)).map(c=>c.name).join(", ")||"None yet")}</td><td><button class="btn sm ghost" data-she="${s.id}">Edit</button> <button class="btn sm ghost" data-shd="${s.id}">Delete</button></td></tr>`).join("")+"</table>":'<p class="empty">No branches yet. Create your first one above, then tick the categories it sells.</p>'}
 $("shList").addEventListener("click",e=>{
   const r=e.target.closest("[data-she]"),d=e.target.closest("[data-shd]");
   if(r){const s=SH.find(x=>x.id===r.dataset.she);$("sh_id").value=s.id;$("sh_name").value=s.name;shCatDraw(C.filter(c=>inShop(c,s.id)).map(c=>c.id));scrollTo(0,0)}
   if(d)guard(d,async()=>{const s=SH.find(x=>x.id===d.dataset.shd);
-    if(C.some(c=>inShop(c,s.id)))throw new Error("Categories are still ticked for this shop. Edit the shop and untick them first.");
-    if(!confirm(`Delete shop "${s.name}"?`))return;
-    await runTx(async t=>t.delete(doc(db,"shops",s.id)));await load();settingsView();toast("Shop deleted")})});
+    if(C.some(c=>inShop(c,s.id)))throw new Error("Categories are still ticked for this branch. Edit the branch and untick them first.");
+    if(!confirm(`Delete branch "${s.name}"?`))return;
+    await runTx(async t=>t.delete(doc(db,"shops",s.id)));await load();settingsView();toast("Branch deleted")})});
 $("shReset").onclick=()=>{$("shForm").reset();$("sh_id").value="";shCatDraw([])};
 $("shForm").onsubmit=e=>{e.preventDefault();guard($("shSave"),async()=>{
   const id=$("sh_id").value,name=$("sh_name").value.trim();
-  if(!name)throw new Error("Enter a shop name.");
-  if(SH.some(s=>s.name.toLowerCase()===name.toLowerCase()&&s.id!==id))throw new Error("That shop already exists.");
+  if(!name)throw new Error("Enter a branch name.");
+  if(SH.some(s=>s.name.toLowerCase()===name.toLowerCase()&&s.id!==id))throw new Error("That branch already exists.");
   const ticked=new Set([...document.querySelectorAll("#shCatList input:checked")].map(i=>i.value));
   const ref=id?doc(db,"shops",id):doc(collection(db,"shops"));
   await runTx(async t=>{
     t.set(ref,{name,updatedAt:serverTimestamp()});
     C.forEach(c=>{const cur=shopIdsOf(c),has=cur.includes(ref.id),want=ticked.has(c.id);
       if(has!==want)t.update(doc(db,"categories",c.id),{shopIds:want?[...cur,ref.id]:cur.filter(x=>x!==ref.id),updatedAt:serverTimestamp()})})});
-  $("shReset").click();await load();settingsView();toast("Shop saved")})};
+  $("shReset").click();await load();settingsView();toast("Branch saved")})};
 document.querySelectorAll("aside nav button").forEach(b=>b.onclick=()=>{pf="all";go(b.dataset.v)});
 document.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>go(b.dataset.go));
 $("newProd").onclick=async()=>{await go("stockin");setMode("new");$("pReset").click();$("p_name").focus()};
@@ -256,9 +440,10 @@ async function dash(){
   const rev=++dashRev;
   const low=P.filter(isLow),out=P.filter(isOut);
   const lb=live(B).filter(b=>b.expiry),exp=lb.filter(b=>daysTo(b)<0),soon=lb.filter(b=>daysTo(b)>=0&&daysTo(b)<=batchWindow(b));
-  const cost=P.reduce((s,p)=>s+p.stock*p.cost,0),retail=P.reduce((s,p)=>s+p.stock*p.price,0),units=P.reduce((s,p)=>s+p.stock,0);
+  const financialAccess=canFeature("accounting");
+  const cost=financialAccess?P.reduce((s,p)=>s+p.stock*p.cost,0):0,retail=financialAccess?P.reduce((s,p)=>s+p.stock*p.price,0):0,units=P.reduce((s,p)=>s+p.stock,0);
   const st=(l,v,sub,c="",tone="b",f="")=>`<div class="stat ${tone} ${c}"${f?` data-f="${f}" tabindex="0" role="button"`:""}><small>${l}</small><b>${v}</b><em>${sub||"&nbsp;"}</em></div>`;
-  const cat={};P.forEach(p=>cat[p.category]=(cat[p.category]||0)+p.stock*p.cost);
+  const cat={};if(financialAccess)P.forEach(p=>cat[p.category]=(cat[p.category]||0)+p.stock*p.cost);
   const cats=Object.entries(cat).sort((a,b)=>b[1]-a[1]),cmax=Math.max(1,...cats.map(c=>c[1]));
   const ws=new Date();ws.setHours(0,0,0,0);ws.setDate(ws.getDate()-ws.getDay());
   const m=await getDocs(query(collection(db,"movements"),where("at",">=",Timestamp.fromDate(ws)),orderBy("at","desc")));
@@ -268,17 +453,22 @@ async function dash(){
   mv.forEach(x=>{const t=x.at?.toDate();if(!t||t<ws)return;if(x.qty>0)inn[t.getDay()]+=x.qty;else outq[t.getDay()]-=x.qty});
   const pn=id=>esc(prodOf(id)?.name||"Archived product");
   const li=(a,f,e="Nothing to show.")=>a.length?a.map(f).join(""):`<p class="empty">${e}</p>`;
-  $("dashboard").innerHTML=`<div class="stats">
-    ${st("Total products",P.length,P.length+" active","","p","all")}${st("Units in stock",units.toLocaleString("en-NG"),"across all products","","p")}${st("Inventory cost value",naira(cost),"what the stock cost you")}${st("Potential retail value",naira(retail),"if all sold at current prices")}
-    ${st("Estimated potential profit",naira(retail-cost),"retail minus cost","","p")}${st("Low stock",low.length,out.length+" out of stock",low.length||out.length?"warn":"","b","low")}
+  const money=n=>hideDashboardMoney?"••••":naira(n),secured=(l,v,sub,c="")=>financialAccess?st(l,money(v),sub,c):`<div class="stat secured"><small>${l}</small><b aria-label="Restricted financial value">🔒 Restricted</b><em>Accounting permission required</em></div>`;
+  $("dashboard").innerHTML=`${financialAccess?`<div class="dash-tools"><button type="button" class="btn ghost sm" id="dashMoneyToggle" aria-pressed="${hideDashboardMoney}">${hideDashboardMoney?"Show financial values":"Hide financial values"}</button></div>`:""}<div class="stats">
+    ${st("Total products",P.length,P.length+" active","","p","all")}${st("Units in stock",units.toLocaleString("en-NG"),"across all products","","p")}${secured("Inventory cost value",cost,"what the stock cost you")}${secured("Potential retail value",retail,"if all sold at current prices")}
+    ${secured("Estimated potential profit",retail-cost,"retail minus cost","p")}${st("Low stock",low.length,out.length+" out of stock",low.length||out.length?"warn":"","b","low")}
     ${st("Expiring soon",soon.length,"within each category's reminder",soon.length?"warn":"","b","expiry")}${st("Expired with stock",exp.length,"remove or write off",exp.length?"bad":"","b","expiry")}</div>
   <div class="cols">
   <div class="panel"><h4>Low-stock alerts</h4>${li(out.concat(low),p=>`<div class="li"><span>${esc(p.name)}<small>${p.stock} ${esc(p.unit)} left, minimum ${minOf(p)}</small></span><span class="tag ${isOut(p)?"t-bad":"t-warn"}">${isOut(p)?"Out":"Low"}</span></div>`,"Every product is above its minimum stock.")}</div>
   <div class="panel"><h4>Expiry alerts</h4>${li(exp.concat(soon),b=>`<div class="li"><span>${pn(b.productId)}<small>Batch ${esc(b.batchNo)}, ${b.qtyRemaining} left</small></span><span class="tag ${daysTo(b)<0?"t-bad":"t-warn"}">${daysTo(b)<0?"Expired":daysTo(b)+" days"}</span></div>`,"No batches are close to expiring.")}</div>
   <div class="panel"><h4>Stock received vs removed (this week)</h4>${chart([inn,outq])}<div class="legend"><span><i></i>Received</span><span><i class="c1"></i>Removed</span></div></div>
   <div class="panel"><h4>Recent movements</h4>${li(mv.slice(0,8),x=>`<div class="li"><span>${esc(x.reason)}<small>${pn(x.productId)}</small></span><b class="${x.qty>0?"pos":"neg"}">${x.qty>0?"+":""}${x.qty}</b></div>`,"No movements yet.")}</div>
-  <div class="panel wide"><h4>Inventory value by category</h4>${cats.length?cats.map(([c,v])=>`<div class="pb"><div><span>${esc(c)}</span><span>${naira(v)}</span></div><div class="pbar"><i style="width:${v/cmax*100}%"></i></div></div>`).join(""):'<p class="empty">Nothing to show.</p>'}</div>
+  <div class="panel wide"><h4>Inventory value by category</h4>${!financialAccess?'<p class="empty">🔒 Accounting permission required to view inventory values.</p>':cats.length?cats.map(([c,v])=>`<div class="pb"><div><span>${esc(c)}</span><span>${money(v)}</span></div>${hideDashboardMoney?"":`<div class="pbar"><i style="width:${v/cmax*100}%"></i></div>`}</div>`).join(""):'<p class="empty">Nothing to show.</p>'}</div>
   </div>`;
+  if(financialAccess)$("dashMoneyToggle").onclick=()=>{hideDashboardMoney=!hideDashboardMoney;
+      try{localStorage.setItem("dr_hide_dashboard_money",hideDashboardMoney?"1":"0")}
+      catch(e){toast("Financial values changed, but this browser could not save the preference.",true)}
+      dash()};
   $("dashboard").querySelectorAll(".stat[data-f]").forEach(s=>{const f=s.dataset.f,fn=()=>{if(f==="expiry")go("expiry");else{pf=f;go("products")}};s.onclick=fn;s.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();fn()}}});
 }
 
@@ -297,7 +487,7 @@ function prodTable(){
     <td>${naira(p.cost)}</td><td>${naira(p.price)}${cpy(p.price)}</td>
     <td>${p.stock} ${esc(p.unit)} ${isOut(p)?'<span class="tag t-bad">Out</span>':isLow(p)?'<span class="tag t-warn">Low</span>':""}</td>
     <td>${minOf(p)}</td>
-    <td>${isAdmin()?`<button class="btn sm ghost" data-e="${p.id}">Edit</button> <button class="btn sm ghost" data-a="${p.id}">Archive</button>`:""}</td></tr>`).join("")+"</table>":`<p class="empty">${P.length?"No products match your search or filter.":"No products yet. Add your first one from Receive stock."}</p>`;
+    <td>${canFeature("products")?`<button class="btn sm ghost" data-e="${p.id}">Edit</button> <button class="btn sm ghost" data-a="${p.id}">Archive</button>`:""}</td></tr>`).join("")+"</table>":`<p class="empty">${P.length?"No products match your search or filter.":"No products yet. Add your first one from Receive stock."}</p>`;
   $("pTable").querySelectorAll("th[data-k]").forEach(h=>h.onclick=()=>{sort={k:h.dataset.k,d:sort.k===h.dataset.k?-sort.d:1};prodTable()});
   $("pTable").querySelectorAll("[data-o]").forEach(b=>b.onclick=()=>openProduct(b.dataset.o));
   $("pTable").querySelectorAll("[data-e]").forEach(b=>b.onclick=()=>edit(b.dataset.e));
@@ -332,8 +522,8 @@ async function prodDetail(){
 
   $("product").innerHTML=`
   <div class="pd-top"><button class="btn ghost" id="pd_back">← Back to products</button><span class="sp"></span>
-    <button class="btn ghost" id="pd_in">+ Receive stock</button><button class="btn ghost" id="pd_out">Stock out</button>
-    ${isAdmin()?'<button class="btn" id="pd_edit">Edit product</button>':""}</div>
+    ${canFeature("stockin")?'<button class="btn ghost" id="pd_in">+ Receive stock</button>':""}${canFeature("stockout")?'<button class="btn ghost" id="pd_out">Stock out</button>':""}
+    ${canFeature("products")?'<button class="btn" id="pd_edit">Edit product</button>':""}</div>
   <div class="stats">
     ${st("In stock",`${p.stock} ${esc(p.unit)}`,status,"p")}
     ${st("Cost price",naira(p.cost),"per "+esc(p.unit))}
@@ -359,7 +549,7 @@ async function prodDetail(){
   ${packs.length?`<div class="card tbl"><h4>PACKS AND PACK PRICES</h4><table><tr><th>Pack</th><th>Contains</th><th>Cost</th><th>Retail price</th><th>Wholesale price</th></tr>${packs.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.qty} ${esc(p.unit)}</td><td>${naira(p.cost*x.qty)}</td><td>${x.price!=null?naira(x.price)+cpy(x.price):"Not set"}</td><td>${x.wholesale!=null?naira(x.wholesale)+cpy(x.wholesale):"Not set"}</td></tr>`).join("")}</table></div>`:""}
   <div class="card tbl"><h4>BATCHES</h4>${bs.length?`<table><tr><th>Batch</th><th>Received</th><th>Qty received</th><th>Remaining</th><th>Unit cost</th><th>Expiry</th><th>Status</th><th>Reference</th><th>By</th></tr>${bs.map(b=>`<tr><td>${esc(b.batchNo)}</td><td>${fmtDate(b.receivedAt)}</td><td>${b.qtyReceived}</td><td>${b.qtyRemaining}</td><td>${naira(b.unitCost)}</td><td>${fmtDate(b.expiry)}</td><td>${bst(b)}</td><td>${esc(b.ref||"—")}</td><td>${esc(b.by||"")}</td></tr>`).join("")}</table>`:'<p class="empty">No batches yet.</p>'}</div>
   <div class="card tbl" id="pd_moves"><h4>MOVEMENT HISTORY</h4><p class="empty">Loading…</p></div>
-  ${isAdmin()?'<div class="card tbl" id="pd_prices"><h4>PRICE HISTORY</h4><p class="empty">Loading…</p></div>':""}`;
+  ${canFeature("products")?'<div class="card tbl" id="pd_prices"><h4>PRICE HISTORY</h4><p class="empty">Loading…</p></div>':""}`;
 
   $("pd_back").onclick=()=>go("products");
   $("pd_in").onclick=async()=>{await go("stockin");setMode("batch");preselect(p,"in");$("in_q").focus()};
@@ -373,7 +563,7 @@ async function prodDetail(){
     const rows=m.docs.map(d=>d.data()).sort((a,b)=>(b.at?.seconds??0)-(a.at?.seconds??0));
     $("pd_moves").innerHTML=`<h4>MOVEMENT HISTORY</h4>`+(rows.length?`<table><tr><th>When</th><th>Reason</th><th>Qty</th><th>Batch</th><th>Note</th><th>By</th></tr>${rows.map(x=>`<tr><td>${fmtTime(x.at)}</td><td>${esc(x.reason)}</td><td class="${x.qty>0?"pos":"neg"}">${x.qty>0?"+":""}${x.qty}</td><td>${esc(bn[x.batchId]||"—")}</td><td>${esc(x.note||"")}</td><td>${esc(x.by)}</td></tr>`).join("")}</table>`:'<p class="empty">No movements yet.</p>');
   }catch(e){console.error(e);$("pd_moves").innerHTML='<h4>MOVEMENT HISTORY</h4><p class="empty">Could not load history.</p>'}
-  if(isAdmin())try{
+  if(canFeature("products"))try{
     const c=await getDocs(query(collection(db,"priceChanges"),where("productId","==",p.id)));
     if(cur!==p.id)return;
     const rows=c.docs.map(d=>d.data()).sort((a,b)=>(b.at?.seconds??0)-(a.at?.seconds??0));
@@ -413,13 +603,13 @@ function refreshNs(){const keep=$("ns_u").value;
   const ps=[{name:$("p_unit").value.trim()||"Base unit",qty:1},...readPacks(false)];
   $("ns_u").innerHTML=ps.map((x,i)=>`<option value="${i}">${esc(x.name)}${x.qty>1?` (${x.qty})`:""}</option>`).join("");
   if(keep&&ps[+keep])$("ns_u").value=keep}
-$("addPack").onclick=()=>{addPackRow();refreshNs()};
+$("addPack").onclick=()=>{addPackRow();refreshNs();updateAutomaticProductPricing()};
 $("packRows").addEventListener("input",refreshNs);
-$("packRows").addEventListener("click",e=>{if(e.target.closest(".pk_x")){e.target.closest(".packrow").remove();refreshNs()}});
+$("packRows").addEventListener("click",e=>{if(e.target.closest(".pk_x")){e.target.closest(".packrow").remove();refreshNs();updateAutomaticProductPricing()}});
 $("p_unit").addEventListener("input",refreshNs);
 
 // new mode shows opening-stock fields; edit mode shows cost price instead
-function setEdit(on){$("initStock").hidden=on;$("p_cost_l").hidden=!on;$("pSave").textContent=on?"Save changes":"Save product & stock in"}
+function setEdit(on){$("initStock").hidden=on;$("p_cost_l").hidden=!on;$("p_autoPrice").closest("label").hidden=on;if(on)$("p_autoPrice").checked=false;$("pSave").textContent=on?"Save changes":"Save product & stock in";updateAutomaticProductPricing()}
 async function edit(id){await go("stockin");setMode("new");const p=P.find(x=>x.id===id);if(!p)return;
   $("pForm").reset();$("packRows").innerHTML="";setEdit(true);$("p_id").value=id;
   fillCats(p.category,p.category);
@@ -429,19 +619,24 @@ async function edit(id){await go("stockin");setMode("new");const p=P.find(x=>x.i
   packsOf(p).slice(1).forEach(x=>addPackRow(x.name,x.qty,x.price??"",x.wholesale??""));refreshNs();scrollTo(0,0)}
 $("pReset").onclick=()=>{$("pForm").reset();$("packRows").innerHTML="";$("p_id").value="";setEdit(false);fillCats("");refreshNs()};
 setEdit(false);refreshNs();
+$("p_autoPrice").addEventListener("change",updateAutomaticProductPricing);
+["p_category","p_unit","ns_c","ns_q","ns_x","ns_u"].forEach(id=>$(id).addEventListener("input",updateAutomaticProductPricing));
+["p_category","ns_u"].forEach(id=>$(id).addEventListener("change",updateAutomaticProductPricing));
+$("packRows").addEventListener("input",updateAutomaticProductPricing);
 
 $("pForm").onsubmit=e=>{e.preventDefault();guard($("pSave"),async()=>{
   const id=$("p_id").value,d={};
   for(const k in F)d[k]=$(F[k]).value.trim();
-  if(!d.category)throw new Error("Choose a category. Admins can add categories in Settings.");
+  if(!d.category)throw new Error("Choose a category. Add categories in Branches & settings.");
   if(!d.sku)d.sku=genSku();
   if(PA.some(p=>p.sku===d.sku&&p.id!==id))throw new Error("That SKU already exists.");
   if(d.barcode&&PA.some(p=>p.barcode===d.barcode&&p.id!==id))throw new Error("That barcode already exists.");
   const packs=readPacks(true);
   const old=id?prodOf(id):null;
   // keep any saved pack prices when the pack name and size are unchanged
-  d.packs=packs;
-  const rp=$("p_price").value,wp=$("p_wprice").value;
+  const automatic=$("p_autoPrice").checked?automaticProductPricing():null;
+  d.packs=automatic?automatic.packs:packs;
+  const rp=automatic?String(automatic.price):$("p_price").value,wp=automatic?(automatic.wholesalePrice==null?"":String(automatic.wholesalePrice)):$("p_wprice").value;
   d.price=rp===""?0:parseFloat(rp);if(wp!=="")d.wholesalePrice=parseFloat(wp);
   if(!(d.price>=0)||(wp!==""&&!(d.wholesalePrice>=0)))throw new Error("Prices cannot be negative.");
   Object.assign(d,readDiscount("p_discountType","p_discountValue","product"));
@@ -457,7 +652,7 @@ $("pForm").onsubmit=e=>{e.preventDefault();guard($("pSave"),async()=>{
   const pk=[{name:d.unit,qty:1},...d.packs][+$("ns_u").value||0]||{qty:1};
   const units=r6(q*pk.qty);
   const unitCost=units>0?(num("ns_c")*q+num("ns_x"))/units:0;
-  d.cost=Math.round(unitCost*100)/100;
+  d.cost=automatic?automatic.cost:Math.round(unitCost*100)/100;
   const pref=doc(collection(db,"products"));
   await runTx(async t=>{
     t.set(pref,{...d,minStock:5,stock:units,archived:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});
@@ -858,7 +1053,7 @@ function calc(){
   ${s(margin.toFixed(1)+"%","Gross margin (profit ÷ price)","p")}${s(markup.toFixed(1)+"%","Markup (profit ÷ cost)")}
   ${p?s(naira(profit*p.stock),`Profit at current stock (${p.stock} ${esc(p.unit)})`):""}</div>
   ${packRows.length>1?`<div class="tbl"><table><tr><th>Pack</th><th>Contains</th><th>Cost</th><th>Retail price</th>${sw!=null?"<th>Wholesale price</th>":""}<th>Retail profit</th></tr>${packRows.map(r=>`<tr><td>${esc(r.name)}</td><td>${r.qty} ${esc(p.unit)}</td><td>${naira(r.pc)}</td><td><b>${naira(r.price)}</b>${cpy(r.price)}</td>${sw!=null?`<td><b>${naira(r.wprice)}</b>${cpy(r.wprice)}</td>`:""}<td>${naira(r.pr)}</td></tr>`).join("")}</table></div>`:""}
-  ${warn?`<p class="err">${esc(warn)}</p>`:""}${p&&isAdmin()?`<button class="btn" id="apply" type="button">Apply prices to ${esc(p.name)}</button>`:""}`;
+  ${warn?`<p class="err">${esc(warn)}</p>`:""}${p&&canFeature("pricing")?`<button class="btn" id="apply" type="button">Apply prices to ${esc(p.name)}</button>`:""}`;
   $("apply")?.addEventListener("click",ev=>guard(ev.target,async()=>{
     if(sp<=0)throw new Error("Selling price must be greater than zero.");
     if(warn&&!confirm(warn+" Apply anyway?"))return;
@@ -880,8 +1075,8 @@ const ruleText=c=>{const e=v=>v===""||v==null;
   return [...(c.rules||[]).map(r=>`cost ${r.op} ${Number(r.value).toLocaleString("en-NG")} → retail ${r.markup}%${e(r.wholesale)?"":`, wholesale ${r.wholesale}%`}`),
   e(c.defaultMarkup)&&e(c.defaultWholesale)?"":`otherwise retail ${e(c.defaultMarkup)?"none":c.defaultMarkup+"%"}, wholesale ${e(c.defaultWholesale)?"none":c.defaultWholesale+"%"}`].filter(Boolean).join("; ")||"No rules"};
 function settingsView(){
-  shopsView();rcFill(RC);
-  $("csList").innerHTML=C.length?"<table><tr><th>Category</th><th>Shop</th><th>Markup rules</th><th>Discount</th><th>Minimum stock</th><th>Expiry reminder</th><th>Products</th><th></th></tr>"+C.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(shopIdsOf(c).map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"Unassigned")}</td><td style="white-space:normal">${esc(ruleText(c))}</td><td>${c.discountType==="percent"?`${c.discountValue}% off`:c.discountType==="fixed"?`${naira(c.discountValue)} off per sold unit`:"—"}</td><td>${c.minStock===""||c.minStock==null?"Not set":c.minStock}</td><td>${c.expiryMonths} mo before</td><td>${PA.filter(p=>p.category===c.name).length}</td>
+  shopsView();rcFill(RC);supermarketsView();
+  $("csList").innerHTML=C.length?"<table><tr><th>Category</th><th>Branches</th><th>Markup rules</th><th>Discount</th><th>Minimum stock</th><th>Expiry reminder</th><th>Products</th><th></th></tr>"+C.map(c=>`<tr><td>${esc(c.name)}</td><td style="white-space:normal">${esc(shopIdsOf(c).map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"Unassigned")}</td><td style="white-space:normal">${esc(ruleText(c))}</td><td>${c.discountType==="percent"?`${c.discountValue}% off`:c.discountType==="fixed"?`${naira(c.discountValue)} off per sold unit`:"—"}</td><td>${c.minStock===""||c.minStock==null?"Not set":c.minStock}</td><td>${c.expiryMonths} mo before</td><td>${PA.filter(p=>p.category===c.name).length}</td>
     <td><button class="btn sm ghost" data-ce="${c.id}">Edit</button> <button class="btn sm ghost" data-cd="${c.id}">Delete</button></td></tr>`).join("")+"</table>":'<p class="empty">No categories yet. Add your first one above.</p>';
   $("csList").querySelectorAll("[data-ce]").forEach(b=>b.onclick=()=>{const c=C.find(x=>x.id===b.dataset.ce);
     $("csForm").reset();$("csRules").innerHTML="";$("cs_id").value=c.id;$("cs_name").value=c.name;$("cs_def").value=c.defaultMarkup??"";$("cs_dw").value=c.defaultWholesale??"";$("cs_discountType").value=c.discountType||"";$("cs_discountValue").value=c.discountValue??"";$("cs_exp").value=c.expiryMonths??1;$("cs_min").value=c.minStock??"";csShopsDraw(shopIdsOf(c));
@@ -893,11 +1088,28 @@ function settingsView(){
     await runTx(async t=>t.delete(doc(db,"categories",c.id)));
     await load();settingsView();toast("Category deleted")}));
 }
+function supermarketsView(){
+  const box=$("supermarketSettings");
+  box.hidden=!isSuper();
+  if(!isSuper())return;
+  $("supermarketList").innerHTML=SM.length?`<table><tr><th>Supermarket</th><th>Status</th></tr>${SM.map(s=>`<tr><td>${esc(s.name)}</td><td>${s.id===supermarketId?"Active":"Available"}</td></tr>`).join("")}</table>`:'<p class="empty">No supermarkets yet.</p>'
+}
+$("supermarketForm").onsubmit=e=>{e.preventDefault();guard($("supermarketSave"),async()=>{
+  if(!isSuper())throw new Error("Only the account owner can add a supermarket.");
+  const name=$("supermarketName").value.trim();
+  if(!name)throw new Error("Enter a supermarket name.");
+  if(SM.some(s=>s.name.toLowerCase()===name.toLowerCase()))throw new Error("A supermarket with that name already exists.");
+  const ref=doc(collection(db,"supermarkets"));
+  await runTx(t=>t.set(ref,{name,isDefault:false,migrationComplete:true,createdAt:serverTimestamp()}));
+  SM.push({id:ref.id,name,isDefault:false,migrationComplete:true});
+  $("supermarketName").value="";supermarketUi();supermarketsView();toast("Supermarket added");
+  $("supermarketSel").value=ref.id;await $("supermarketSel").onchange()
+})};
 $("csReset").onclick=()=>{$("csForm").reset();$("csRules").innerHTML="";$("cs_id").value="";csShopsDraw([])};
 $("csForm").onsubmit=e=>{e.preventDefault();guard($("csSave"),async()=>{
   const id=$("cs_id").value,name=$("cs_name").value.trim();
   if(!name)throw new Error("Enter a category name.");
-  const shopIds=csSel();if(!shopIds.length)throw new Error("Tick at least one shop that sells this category.");
+  const shopIds=csSel();if(!shopIds.length)throw new Error("Tick at least one branch that sells this category.");
   if(C.some(c=>c.name.toLowerCase()===name.toLowerCase()&&c.id!==id))throw new Error("That category already exists.");
   const rules=[...document.querySelectorAll("#csRules .rulerow")].map(r=>{
     const op=r.querySelector(".r_op").value,v=r.querySelector(".r_v").value,mk=r.querySelector(".r_m").value,wh=r.querySelector(".r_w").value;
@@ -957,7 +1169,7 @@ function txDraw(){
     rows.slice(0,MAX).map(r=>`<tr><td>${r.when?r.when.toLocaleString("en-NG"):""}</td><td>${esc(r.product)}</td><td>${esc(r.sku)}</td><td class="${r.qty>0?"pos":"neg"}">${r.qty>0?"+":""}${r.qty} ${esc(r.unit)}</td><td>${esc(r.reason)}</td><td>${esc(r.batch||"—")}</td><td>${esc(r.ref||"—")}</td><td>${esc(r.note)}</td><td>${esc(r.by)}</td></tr>`).join("")+"</table>"+(rows.length>MAX?`<p class="empty">Showing the first ${MAX} of ${rows.length}. Export the CSV to get all of them.</p>`:""):'<p class="empty">No transactions in this period.</p>'}
 const csvCell=v=>{let s=String(v??"");if(typeof v==="string"&&/^[=+\-@\t\r]/.test(s))s="'"+s;return/[",\n\r]/.test(s)?`"${s.replace(/"/g,'""')}"`:s};
 function txExport(){
-  if(!isSuper())return;const rows=txRows();
+  if(!canFeature("transactions"))return;const rows=txRows();
   if(!rows.length){toast("Nothing to export for this period.",true);return}
   const head=["Date","Time","Product","SKU","Category","Type","Quantity (base units)","Unit","Batch","Reference","Note","By"];
   const lines=[head,...rows.map(r=>[r.when?ymd(r.when):"",r.when?`${pad2(r.when.getHours())}:${pad2(r.when.getMinutes())}:${pad2(r.when.getSeconds())}`:"",r.product,r.sku,r.category,r.reason,r.qty,r.unit,r.batch,r.ref,r.note,r.by])].map(l=>l.map(csvCell).join(","));
@@ -1043,7 +1255,7 @@ $("sl_list").onclick=e=>{const b=e.target.closest("button");if(b)slPick(prodOf(b
 $("sl_u").addEventListener("change",slFill);$("sl_t").addEventListener("change",slFill);$("sl_q").addEventListener("input",slHint);
 
 $("slForm").onsubmit=e=>{e.preventDefault();
-  if(SH.length&&!shop){toast("Choose a shop in the left menu first. Sales are recorded per shop.",true);return}
+  if(SH.length&&!shop){toast("Choose a branch in the left menu first. Sales are recorded per branch.",true);return}
   const p=prodOf($("sl_p").value);if(!p){toast("Choose a product.",true);return}
   const idx=+$("sl_u").value,pk=packsOf(p)[idx],q=num("sl_q"),price=num("sl_pr");
   if(!pk){toast("Choose the unit to sell.",true);return}
@@ -1075,7 +1287,7 @@ $("slClear").onclick=()=>{if(CART.length&&!confirm("Clear the whole cart?"))retu
 $("slHold").onclick=()=>guard($("slHold"),async()=>{
   if(!CART.length)throw new Error("Add at least one product before keeping a sale.");
   if(!user?.uid)throw new Error("Sign in again before keeping this sale.");
-  if(SH.length&&!shop)throw new Error("Choose a shop before keeping this sale.");
+  if(SH.length&&!shop)throw new Error("Choose a branch before keeping this sale.");
   const totals=slTot(),payments=readPays(totals.total).map(p=>({method:p.method,amount:p.raw}));
   const ref=doc(collection(db,"heldSales")),createdMs=Date.now();
   await runTx(async t=>t.set(ref,{ownerUid:user.uid,shopId:shop||"",
@@ -1092,7 +1304,7 @@ async function resumeHeldSale(id){
   if(CART.length&&!confirm("Replace the current sale with this held sale?"))return;
   if(held.shopId&&held.shopId!==shop){
     if(!allowedShops().some(s=>s.id===held.shopId))throw new Error("You do not have access to the shop for this held sale.");
-    shop=held.shopId;localStorage.setItem("dr_shop",shop);$("shopSel").value=shop;await load()
+    shop=held.shopId;localStorage.setItem(branchStorageKey(),shop);$("shopSel").value=shop;await load()
   }
   const items=(held.items||[]).map(line=>{
     const p=P.find(product=>product.id===line.pid);
@@ -1136,7 +1348,7 @@ $("slCheck").onsubmit=e=>{e.preventDefault();if(saving)return;saving=true;guard(
   if(!CART.length)throw new Error("Add at least one product to the cart.");
   if(CART.some(l=>!(l.q>0)))throw new Error("Every cart line needs a quantity above zero.");
   if(CART.some(l=>!(l.price>0)))throw new Error("Every cart line needs a price above zero.");
-  if(SH.length&&!shop)throw new Error("Choose a shop in the left menu first. Sales are recorded per shop.");
+  if(SH.length&&!shop)throw new Error("Choose a branch in the left menu first. Sales are recorded per branch.");
   const pct=$("sl_dt").value==="pct",dv=num("sl_dv");
   if(dv<0)throw new Error("Discount cannot be negative.");
   if(pct&&dv>100)throw new Error("Discount cannot be more than 100%.");
@@ -1195,10 +1407,11 @@ $("slCheck").onsubmit=e=>{e.preventDefault();if(saving)return;saving=true;guard(
   toast(`Sale ${receiptNo} recorded: ${naira(sale.total)}`);
   try{printReceipt({...sale,at:new Date()})}catch(err){console.error(err)}}).finally(()=>{saving=false;slSum()})};
 
-// ---- receipt template (stored in settings/receipt)
+// ---- receipt template
 const RC_DEF={name:"De Rhymes",addr:"",phone:"",head:"",foot:"Thank you for your purchase.",w:"80",s:"13",no:true,date:true,cu:true,pay:true,by:true,note:true};
 let RC={...RC_DEF};
-async function rcLoad(){try{const s=await getDoc(doc(db,"settings","receipt"));RC={...RC_DEF,...(s.exists()?s.data():{})}}catch(e){console.error(e)}}
+const receiptSettingsRef=()=>doc(db,"settings",supermarketId==="default"?"receipt":`receipt_${supermarketId}`);
+async function rcLoad(){try{const s=await getDoc(receiptSettingsRef());RC={...RC_DEF,...(s.exists()?s.data():{})}}catch(e){console.error(e)}}
 const RC_TXT={name:"rc_name",addr:"rc_addr",phone:"rc_phone",head:"rc_head",foot:"rc_foot",w:"rc_w",s:"rc_s"};
 const RC_CHK={no:"rc_no",date:"rc_date",cu:"rc_cu",pay:"rc_pay",by:"rc_by",note:"rc_note"};
 function rcFill(c){for(const k in RC_TXT)$(RC_TXT[k]).value=c[k]??"";for(const k in RC_CHK)$(RC_CHK[k]).checked=!!c[k];rcPreview()}
@@ -1218,7 +1431,7 @@ $("rcForm").addEventListener("input",rcPreview);
 $("rcDef").onclick=()=>rcFill(RC_DEF);
 $("rcForm").onsubmit=e=>{e.preventDefault();guard($("rcSave"),async()=>{
   const c=rcRead();if(!c.name)throw new Error("Enter a business name.");
-  await runTx(async t=>t.set(doc(db,"settings","receipt"),{...c,updatedAt:serverTimestamp()}));
+  await runTx(async t=>t.set(receiptSettingsRef(),{...c,updatedAt:serverTimestamp()}));
   RC=c;toast("Receipt template saved")})};
 
 function printReceipt(s){
@@ -1245,7 +1458,10 @@ document.addEventListener("click",e=>{
   if(!document.body.classList.contains("fs")||document.fullscreenElement||e.target.closest("#slFs"))return;
   try{document.documentElement.requestFullscreen?.().catch(()=>{})}catch{}},true);
 slBarBtns().forEach(b=>b.onclick=()=>slTab(b.dataset.t));
-function slTab(t){slMode=t;
+function slTab(t){
+  const permission={pos:"sales",rv:"sales_report",sr:"sales_report",rf:"refunds"}[t];
+  if(permission&&!canFeature(permission)){toast("You do not have access to that Sales section.",true);return}
+  slMode=t;
   slBarBtns().forEach(b=>b.classList.toggle("on",b.dataset.t===t));
   $("slPos").hidden=t!=="pos";$("slRv").hidden=t!=="rv";$("slSr").hidden=t!=="sr";$("slRf").hidden=t!=="rf";
   if(t==="rv"||t==="sr"){svBuild(t);svLoad(t)}else if(t==="rf")rfView();else $("sl_s").focus()}
@@ -1308,7 +1524,7 @@ const svSum=(a,f)=>money(a.reduce((x,r)=>x+(f(r)||0),0));
 const svMAX=1000;
 function rvDraw(){
   const rows=SV.rv.shown=svFilter("rv");
-  $("rv_o").innerHTML=`<p class="hint sv">${rows.length} receipt${rows.length===1?"":"s"}, total ${naira(svSum(rows,r=>r.total))}</p><div class="card tbl">`+(rows.length?`<table class="svt"><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Items</th><th>Payment</th><th>Total</th><th>By</th><th></th></tr>${rows.slice(0,svMAX).map((r,i)=>`<tr><td>${svTime(r)}</td><td>${esc(r.receiptNo)}</td><td>${esc(r.customer||"—")}</td><td class="it">${(r.items||[]).map(x=>`${esc(x.name)} ×${x.qty}`).join(", ")}</td><td>${esc(r.payment)}</td><td><b>${naira(r.total)}</b></td><td>${esc(r.by)}</td><td><button type="button" class="btn sm ghost" data-rc="${i}">Print</button>${isAdmin()?` <button type="button" class="btn sm ghost" data-rf="${esc(r.receiptNo)}">Refund</button>`:""}</td></tr>`).join("")}</table>`+(rows.length>svMAX?`<p class="empty">Showing the first ${svMAX} of ${rows.length}. Narrow the period or search.</p>`:""):'<p class="empty">No receipts found for this period or search.</p>')+"</div>"}
+  $("rv_o").innerHTML=`<p class="hint sv">${rows.length} receipt${rows.length===1?"":"s"}, total ${naira(svSum(rows,r=>r.total))}</p><div class="card tbl">`+(rows.length?`<table class="svt"><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Items</th><th>Payment</th><th>Total</th><th>By</th><th></th></tr>${rows.slice(0,svMAX).map((r,i)=>`<tr><td>${svTime(r)}</td><td>${esc(r.receiptNo)}</td><td>${esc(r.customer||"—")}</td><td class="it">${(r.items||[]).map(x=>`${esc(x.name)} ×${x.qty}`).join(", ")}</td><td>${esc(r.payment)}</td><td><b>${naira(r.total)}</b></td><td>${esc(r.by)}</td><td><button type="button" class="btn sm ghost" data-rc="${i}">Print</button>${canFeature("refunds")?` <button type="button" class="btn sm ghost" data-rf="${esc(r.receiptNo)}">Refund</button>`:""}</td></tr>`).join("")}</table>`+(rows.length>svMAX?`<p class="empty">Showing the first ${svMAX} of ${rows.length}. Narrow the period or search.</p>`:""):'<p class="empty">No receipts found for this period or search.</p>')+"</div>"}
 function srDraw(){
   const rows=SV.sr.shown=svFilter("sr"),base=svFilter("sr",false),m=$("sr_m").value;
   const rev=svSum(rows,r=>r.total),n=rows.length;
@@ -1318,40 +1534,60 @@ function srDraw(){
     return`<button type="button" data-pay="${esc(p)}" class="${m===p?"on":""}"><small>${esc(p)}</small><b>${naira(v)}</b><small>${a.length} sale${a.length===1?"":"s"} · ${baseRev?Math.round(v/baseRev*100):0}%</small></button>`}).join("");
   const staff={};rows.forEach(r=>{const x=staff[r.by||"—"]=staff[r.by||"—"]||{n:0,v:0};x.n++;x.v+=r.total||0});
   const sl=Object.entries(staff).sort((a,b)=>b[1].v-a[1].v);
-  $("sr_o").innerHTML=`<div class="stats">${st("Transactions",n,"p")}${st("Revenue",naira(rev))}${st("Average sale",naira(n?money(rev/n):0))}${st("Discounts given",naira(svSum(rows,r=>r.discount)))}${st("Refunds",naira(svSum(SV.sr.rf||[],r=>r.amount)),SV.sr.rf?.length?"warn":"b")}${st("Gross profit (after refunds)",naira(money(svSum(rows,r=>r.profit)-svSum(SV.sr.rf||[],r=>r.profitLost))),"p","adm")}</div>
+  $("sr_o").innerHTML=`<div class="stats">${st("Transactions",n,"p")}${st("Revenue",naira(rev))}${st("Average sale",naira(n?money(rev/n):0))}${st("Discounts given",naira(svSum(rows,r=>r.discount)))}${st("Refunds",naira(svSum(SV.sr.rf||[],r=>r.amount)),SV.sr.rf?.length?"warn":"b")}${canFeature("analytics")?st("Gross profit (after refunds)",naira(money(svSum(rows,r=>r.profit)-svSum(SV.sr.rf||[],r=>r.profitLost))),"p"):""}</div>
   <h3>Revenue by payment method <small class="hint">tap one to filter the list</small></h3><div class="pmx">${pm}</div>
   ${sl.length?`<div class="panel" style="margin-bottom:16px;min-height:0"><h4>SALES BY STAFF</h4>${sl.map(([u,x])=>`<div class="li"><span>${esc(u)}<small>${x.n} sale${x.n===1?"":"s"}</small></span><b>${naira(money(x.v))}</b></div>`).join("")}</div>`:""}
-  <div class="card tbl">${n?`<table class="svt"><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Items</th><th>Payment</th><th>Discount</th><th>Total</th><th>By</th><th></th></tr>${rows.slice(0,svMAX).map((r,i)=>`<tr><td>${svTime(r)}</td><td>${esc(r.receiptNo)}</td><td>${esc(r.customer||"—")}</td><td class="it">${(r.items||[]).map(x=>`${esc(x.name)}<small>${x.qty} ${esc(x.packName||"")} × ${naira(x.unitPrice)}</small>`).join("")}</td><td>${esc(r.payment)}</td><td>${r.discount?naira(r.discount):"—"}</td><td><b>${naira(r.total)}</b></td><td>${esc(r.by)}</td><td><button type="button" class="btn sm ghost" data-rc="${i}">Receipt</button>${isAdmin()?` <button type="button" class="btn sm ghost" data-rf="${esc(r.receiptNo)}">Refund</button>`:""}</td></tr>`).join("")}</table>`+(n>svMAX?`<p class="empty">Showing the first ${svMAX} of ${n}. Narrow the period or search.</p>`:""):'<p class="empty">No sales found for this period or search.</p>'}</div>`}
-function salesView(){slTab("pos");slListDraw();slCartDraw();if($("sl_p").value)slFill()}
+  <div class="card tbl">${n?`<table class="svt"><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Items</th><th>Payment</th><th>Discount</th><th>Total</th><th>By</th><th></th></tr>${rows.slice(0,svMAX).map((r,i)=>`<tr><td>${svTime(r)}</td><td>${esc(r.receiptNo)}</td><td>${esc(r.customer||"—")}</td><td class="it">${(r.items||[]).map(x=>`${esc(x.name)}<small>${x.qty} ${esc(x.packName||"")} × ${naira(x.unitPrice)}</small>`).join("")}</td><td>${esc(r.payment)}</td><td>${r.discount?naira(r.discount):"—"}</td><td><b>${naira(r.total)}</b></td><td>${esc(r.by)}</td><td><button type="button" class="btn sm ghost" data-rc="${i}">Receipt</button>${canFeature("refunds")?` <button type="button" class="btn sm ghost" data-rf="${esc(r.receiptNo)}">Refund</button>`:""}</td></tr>`).join("")}</table>`+(n>svMAX?`<p class="empty">Showing the first ${svMAX} of ${n}. Narrow the period or search.</p>`:""):'<p class="empty">No sales found for this period or search.</p>'}</div>`}
+function salesView(){const tab=canFeature("sales")?"pos":canFeature("sales_report")?"sr":"rf";slTab(tab);slListDraw();slCartDraw();if($("sl_p").value)slFill()}
 // ---- staff accounts (superadmin only)
 const normUser=s=>s.trim().toLowerCase();
 const okUser=s=>/^[a-z0-9._-]{3,20}$/.test(s);
 const USER_ERR="Username must be 3 to 20 characters: letters, numbers, dot, dash or underscore.";
 let U=[];
-const shopNames=u=>u.role==="admin"||u.role==="superadmin"||u.allShops===true||!Array.isArray(u.shops)?"All shops":(u.shops.map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"None");
+const accountFeatures=u=>Array.isArray(u.permissions)?u.permissions:u.role==="admin"?FEATURES.map(f=>f.id):DEFAULT_FEATURES;
+const featureNames=u=>u.role==="superadmin"?"Owner":(accountFeatures(u).map(id=>FEATURES.find(f=>f.id===id)?.label).filter(Boolean).join(", ")||"None");
+const shopNames=u=>u.role==="admin"||u.role==="superadmin"||u.allShops===true||!Array.isArray(u.shops)?"All branches":(u.shops.map(id=>ALLSH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"None");
+const supermarketNames=u=>u.role==="superadmin"||u.allSupermarkets===true||!Array.isArray(u.supermarkets)?"All supermarkets":(u.supermarkets.map(id=>SM.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"None");
+function stPermissionsDraw(selected=NEW_ACCOUNT_FEATURES,locked=false){
+  const picked=new Set(selected);
+  $("stPermissions").innerHTML=FEATURES.map(f=>`<label><input type="checkbox" class="st_perm" value="${f.id}"${picked.has(f.id)||f.id==="dashboard"?" checked":""}${f.id==="dashboard"||locked?" disabled":""}> ${esc(f.label)}</label>`).join("");
+}
+const stSupermarketsSelected=()=>[...document.querySelectorAll("#stSupermarkets input:checked")].map(i=>i.value);
+function stSupermarketsDraw(all=false,selected=[supermarketId]){
+  $("st_allSupermarkets").checked=all;
+  $("stSupermarkets").innerHTML=allowedSupermarkets().map(s=>`<label><input type="checkbox" class="st_sm" value="${s.id}"${selected.includes(s.id)?" checked":""}${all?" disabled":""}> ${esc(s.name)}</label>`).join("")||'<small class="hint">No supermarkets are available.</small>';
+}
 function stAccessDraw(all=false,sel=[]){
   $("st_all").checked=all;
-  $("stShops").innerHTML=SH.length?SH.map(s=>`<label><input type="checkbox" class="st_s" value="${s.id}"${sel.includes(s.id)?" checked":""}${all?" disabled":""}> ${esc(s.name)}</label>`).join(""):'<small class="hint">No shops yet. Create them in Settings first.</small>';
-  $("stAccess").hidden=$("st_role").value==="admin"}
-function stFormReset(){$("stForm").reset();$("st_id").value="";$("st_pw").required=true;$("st_pwl").hidden=false;$("st_email").disabled=false;$("st_role").disabled=false;$("stSave").textContent="Create account";$("stCancel").hidden=true;stAccessDraw(false,[])}
+  const selectedSupermarkets=new Set($("st_allSupermarkets").checked?allowedSupermarkets().map(s=>s.id):stSupermarketsSelected());
+  const branches=ALLSH.filter(s=>selectedSupermarkets.has(s.supermarketId));
+  $("stShops").innerHTML=branches.length?branches.map(s=>`<label><input type="checkbox" class="st_s" value="${s.id}"${sel.includes(s.id)?" checked":""}${all?" disabled":""}> ${esc(s.name)} <small>${esc(SM.find(x=>x.id===s.supermarketId)?.name||"")}</small></label>`).join(""):'<small class="hint">No branches in the selected supermarkets yet.</small>';
+}
+function stFormReset(){$("stForm").reset();$("st_id").value="";$("st_pw").required=true;$("st_pwl").hidden=false;$("st_email").disabled=false;$("st_all").disabled=false;$("st_allSupermarkets").disabled=false;$("stSave").textContent="Create account";$("stCancel").hidden=true;stSupermarketsDraw(false,[supermarketId]);stPermissionsDraw();stAccessDraw(false,[])}
 $("st_all").onchange=()=>document.querySelectorAll("#stShops input").forEach(i=>{i.disabled=$("st_all").checked;if($("st_all").checked)i.checked=false});
-$("st_role").onchange=()=>{$("stAccess").hidden=$("st_role").value==="admin"};
+$("st_allSupermarkets").onchange=()=>{const all=$("st_allSupermarkets").checked;document.querySelectorAll("#stSupermarkets input").forEach(i=>i.disabled=all);stAccessDraw($("st_all").checked,[])};
+$("stSupermarkets").addEventListener("change",()=>{const selected=new Set(stSupermarketsSelected());document.querySelectorAll("#stShops input").forEach(i=>{if(!ALLSH.some(s=>s.id===i.value&&selected.has(s.supermarketId)))i.checked=false});stAccessDraw($("st_all").checked,[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value))});
 $("stCancel").onclick=stFormReset;
 async function staffView(){
   const s=await getDocs(collection(db,"users"));
+  const supermarketOptions=allowedSupermarkets();
+  const branches=await Promise.all(supermarketOptions.map(sm=>getDocs(firestoreQuery(collection(db,"shops"),where("supermarketId","==",sm.id)))));
+  ALLSH=branches.flatMap((snap,i)=>snap.docs.map(d=>({id:d.id,...d.data(),supermarketId:supermarketOptions[i].id})));
   U=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name||a.email||"").localeCompare(String(b.name||b.email||"")));
-  if(!$("st_id").value)stAccessDraw($("st_all").checked,[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value));
-  $("stList").innerHTML=U.length?"<table><tr><th>Name</th><th>Username</th><th>Email</th><th>Role</th><th>Shops</th><th>Status</th><th></th></tr>"+U.map(u=>{const me=u.id===user.uid,off=u.active===false;
-    return `<tr><td>${esc(u.name||"—")}</td><td>${esc(u.username||"—")}</td><td>${esc(u.synthetic?"(none)":u.email||"—")}</td><td>${esc(u.role)}</td><td style="white-space:normal">${esc(shopNames(u))}</td>
+  if(!$("st_id").value){stSupermarketsDraw($("st_allSupermarkets").checked,stSupermarketsSelected().length?stSupermarketsSelected():[supermarketId]);stAccessDraw($("st_all").checked,[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value));stPermissionsDraw()}
+  $("stList").innerHTML=U.length?"<table><tr><th>Name</th><th>Username</th><th>Email</th><th>Features</th><th>Supermarkets</th><th>Branches</th><th>Status</th><th></th></tr>"+U.map(u=>{const me=u.id===user.uid,off=u.active===false;
+    return `<tr><td>${esc(u.name||"—")}</td><td>${esc(u.username||"—")}</td><td>${esc(u.synthetic?"(none)":u.email||"—")}</td><td style="white-space:normal">${esc(featureNames(u))}</td><td style="white-space:normal">${esc(supermarketNames(u))}</td><td style="white-space:normal">${esc(shopNames(u))}</td>
     <td><span class="tag ${off?"t-bad":"t-ok"}">${off?"Deactivated":"Active"}</span></td>
     <td><button class="btn sm ghost" data-ed="${u.id}">Edit</button> ${!u.username?`<button class="btn sm ghost" data-un="${u.id}">Set username</button> `:""}${u.email&&!u.synthetic?`<button class="btn sm ghost" data-rs="${u.id}">Reset password email</button> `:""}${me?"You":`<button class="btn sm ghost" data-tg="${u.id}">${off?"Reactivate":"Deactivate"}</button>`}</td></tr>`}).join("")+"</table>":'<p class="empty">No accounts yet.</p>';
   const q=a=>$("stList").querySelectorAll(a);
   q("[data-ed]").forEach(b=>b.onclick=()=>{const u=U.find(x=>x.id===b.dataset.ed);
     $("st_id").value=u.id;$("st_name").value=u.name||"";$("st_user").value=u.username||"";$("st_email").value=u.synthetic?"":u.email||"";$("st_email").disabled=true;
     $("st_pw").required=false;$("st_pw").value="";$("st_pwl").hidden=true;
-    $("st_role").value=u.role==="admin"?"admin":"staff";$("st_role").disabled=u.role==="superadmin"||u.id===user.uid;
+    stPermissionsDraw(accountFeatures(u),u.role==="superadmin"||u.id===user.uid);
+    const allSupermarkets=u.allSupermarkets===true||!Array.isArray(u.supermarkets),supermarkets=allSupermarkets?[]:u.supermarkets;
+    stSupermarketsDraw(allSupermarkets,supermarkets);
     const all=u.allShops===true||!Array.isArray(u.shops);stAccessDraw(all,all?[]:u.shops);
-    if(u.role==="superadmin")$("stAccess").hidden=true;
+    if(u.role==="superadmin"||u.id===user.uid){$("st_all").disabled=true;$("st_allSupermarkets").disabled=true;document.querySelectorAll("#stShops input,#stSupermarkets input").forEach(i=>i.disabled=true)}
     $("stSave").textContent="Save changes";$("stCancel").hidden=false;scrollTo(0,0)});
   q("[data-tg]").forEach(b=>b.onclick=()=>guard(b,async()=>{
     const u=U.find(x=>x.id===b.dataset.tg),off=u.active!==false;
@@ -1370,14 +1606,18 @@ async function staffView(){
     await staffView();toast("Username saved")}));
 }
 $("stForm").onsubmit=e=>{e.preventDefault();guard($("stSave"),async()=>{
-  const id=$("st_id").value,name=$("st_name").value.trim(),un=normUser($("st_user").value),em=$("st_email").value.trim().toLowerCase(),pw=$("st_pw").value,rl=$("st_role").value;
+  const id=$("st_id").value,name=$("st_name").value.trim(),un=normUser($("st_user").value),em=$("st_email").value.trim().toLowerCase(),pw=$("st_pw").value;
   if(!okUser(un))throw new Error(USER_ERR);
-  const all=rl==="admin"||$("st_all").checked,shops=all?[]:[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value);
-  if(!all&&SH.length&&!shops.length)throw new Error("Tick at least one shop, or tick All shops.");
-  const access={allShops:all,shops};
+  const permissions=[...document.querySelectorAll("#stPermissions input:checked")].map(i=>i.value);
+  const allSupermarkets=$("st_allSupermarkets").checked,supermarkets=allSupermarkets?[]:stSupermarketsSelected();
+  if(!allSupermarkets&&!supermarkets.length)throw new Error("Select at least one supermarket, or tick All supermarkets.");
+  const all=$("st_all").checked,shops=all?[]:[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value);
+  const selectedSupermarkets=allSupermarkets?allowedSupermarkets().map(s=>s.id):supermarkets;
+  if(!all&&ALLSH.some(s=>selectedSupermarkets.includes(s.supermarketId))&&!shops.length)throw new Error("Tick at least one branch, or tick All branches.");
+  const access={allShops:all,shops,allSupermarkets,supermarkets};
   if(id){
     const u=U.find(x=>x.id===id);if(!u)throw new Error("Account not found.");
-    const sup=u.role==="superadmin",upd=sup?{name,allShops:true,shops:[]}:{name,role:rl,...access},changed=un!==(u.username||"");
+    const sup=u.role==="superadmin",upd=sup?{name,allShops:true,shops:[],allSupermarkets:true}:{name,role:"custom",permissions,...access},changed=un!==(u.username||"");
     if(changed)upd.username=un;
     await runTx(async t=>{
       if(changed&&(await t.get(doc(db,"usernames",un))).exists())throw new Error("That username is taken.");
@@ -1392,7 +1632,7 @@ $("stForm").onsubmit=e=>{e.preventDefault();guard($("stSave"),async()=>{
   catch(err){throw new Error(err.code==="auth/email-already-in-use"?"That email already has an account.":err.message)}
   finally{await signOut(auth2).catch(()=>{})}
   await runTx(async t=>{
-    t.set(doc(db,"users",uid),{name,username:un,email,synthetic,role:rl,...access,active:true,createdAt:serverTimestamp()});
+    t.set(doc(db,"users",uid),{name,username:un,email,synthetic,role:"custom",permissions,...access,active:true,createdAt:serverTimestamp()});
     t.set(doc(db,"usernames",un),{uid,email})});
   stFormReset();await staffView();toast("Account created")})};
 
@@ -1518,7 +1758,7 @@ function rfCalc(){const {sale}=RFS;let v=0;
   document.querySelectorAll("#rf_sale tr[data-k]").forEach(tr=>{v+=(parseFloat(tr.querySelector(".rf_q").value)||0)*sale.items[+tr.dataset.k].unitPrice});
   $("rf_a").value=money(v*rfRatio(sale))||""}
 async function rfSubmit(){
-  if(!isAdmin())throw new Error("Only admins can process refunds.");
+  if(!canFeature("refunds"))throw new Error("You do not have permission to process refunds.");
   const {sale,ret,refunded}=RFS;
   const lines=[...document.querySelectorAll("#rf_sale tr[data-k]")].map(tr=>({k:+tr.dataset.k,q:parseFloat(tr.querySelector(".rf_q").value)||0,ok:tr.querySelector(".rf_c").value==="ok"})).filter(l=>l.q>0);
   if(!lines.length)throw new Error("Enter the quantity being returned for at least one item.");
@@ -1550,9 +1790,72 @@ async function rfSubmit(){
       t.set(doc(collection(db,"movements")),{productId:x.pid,batchId:b?x.bid:null,qty:x.qty,reason:"Return",note:`Refund ${refundNo} for ${sale.receiptNo}`,ref:refundNo,saleId:sale.id,by:user.email,at:nowTs()})});
     pids.forEach(pid=>t.update(PD[pid].ref,{stock:increment(r6(PD[pid].stock-PD[pid].start)),updatedAt:serverTimestamp()}));
     Object.values(BT).forEach(b=>{if(b)t.update(b.ref,{qtyRemaining:increment(r6(b.left-b.start))})});
-    t.set(rref,{refundNo,shopId:sale.shopId||shop||"",saleId:sale.id,receiptNo:sale.receiptNo,customer:sale.customer||"",items,amount,method,reason,note,costBack,writeOff,profitLost:money(amount-costBack),by:user.email,at:nowTs()})});
+    t.set(rref,{refundNo,shopId:sale.shopId||shop||"",saleId:sale.id,saleBy:sale.by||"Unknown",receiptNo:sale.receiptNo,customer:sale.customer||"",items,amount,method,reason,note,costBack,writeOff,profitLost:money(amount-costBack),by:user.email,at:nowTs()})});
   await load();toast(`Refund ${refundNo} recorded: ${naira(amount)}`);
   await rfFind(sale.receiptNo);rfHistory()}
+
+// ================= accounting =================
+let acReq=0;
+function accountingView(){
+  if(!$("ac_from").value){const now=new Date();$("ac_from").value=ymd(new Date(now.getFullYear(),now.getMonth(),1))}
+  if(!$("ac_to").value)$("ac_to").value=ymd(new Date());
+  $("ac_run").onclick=accountingLoad;
+  accountingLoad()
+}
+async function accountingLoad(){
+  if(!canFeature("accounting"))return;
+  const from=$("ac_from").value,to=$("ac_to").value,my=++acReq;
+  if(!from||!to){$("ac_reports").innerHTML='<p class="empty">Choose both report dates.</p>';return}
+  let start=fromYmd(from),end=fromYmd(to);
+  if(end<start)[start,end]=[end,start];
+  end=new Date(end.getFullYear(),end.getMonth(),end.getDate()+1);
+  $("ac_range").textContent=`${start.toLocaleDateString("en-NG")} to ${new Date(end-1).toLocaleDateString("en-NG")}`;
+  $("ac_summary").innerHTML="";$("ac_reports").innerHTML='<p class="empty">Loading accounting data…</p>';
+  const supermarkets=allowedSupermarkets();
+  const branchAllowed=id=>!id||isAdmin()||ACC.all||ACC.shops.includes(id);
+  try{
+    const records=await Promise.all(supermarkets.map(async sm=>{
+      const read=name=>getDocs(firestoreQuery(collection(db,name),
+        where("supermarketId","==",sm.id),where("at",">=",Timestamp.fromDate(start)),
+        where("at","<",Timestamp.fromDate(end)),orderBy("at","desc")));
+      const [sales,refunds,branches]=await Promise.all([read("sales"),read("refunds"),
+        getDocs(firestoreQuery(collection(db,"shops"),where("supermarketId","==",sm.id)))]);
+      return{sm,sales:sales.docs.map(d=>({id:d.id,...d.data()})),
+        refunds:refunds.docs.map(d=>d.data()),branches:branches.docs.map(d=>({id:d.id,...d.data()}))}
+    }));
+    if(my!==acReq)return;
+    const maps={supermarket:new Map(),branch:new Map(),person:new Map()},total={revenue:0,cost:0,profit:0,sales:0,refunds:0};
+    const add=(bucket,key,label,type,value)=>{
+      if(!bucket.has(key))bucket.set(key,{label,revenue:0,cost:0,profit:0,sales:0,refunds:0});
+      const row=bucket.get(key);row.revenue+=value.revenue;row.cost+=value.cost;row.profit+=value.profit;row[type]++;
+    };
+    records.forEach(({sm,sales,refunds,branches})=>{
+      const branchNames=new Map(branches.map(s=>[s.id,s.name]));
+      sales.filter(s=>branchAllowed(s.shopId)).forEach(s=>{
+        const value={revenue:Number(s.total)||0,cost:Number(s.costTotal)||0,profit:Number(s.profit)||0};
+        total.revenue+=value.revenue;total.cost+=value.cost;total.profit+=value.profit;total.sales++;
+        add(maps.supermarket,sm.id,sm.name,"sales",value);
+        const branchKey=s.shopId||"unassigned",branchName=branchNames.get(s.shopId)||"Unassigned";
+        add(maps.branch,`${sm.id}:${branchKey}`,`${sm.name} · ${branchName}`,"sales",value);
+        add(maps.person,s.by||"Unknown",s.by||"Unknown","sales",value)
+      });
+      refunds.filter(r=>branchAllowed(r.shopId)).forEach(r=>{
+        const value={revenue:-(Number(r.amount)||0),cost:-(Number(r.costBack)||0),profit:-(Number(r.profitLost)||0)};
+        total.revenue+=value.revenue;total.cost+=value.cost;total.profit+=value.profit;total.refunds++;
+        add(maps.supermarket,sm.id,sm.name,"refunds",value);
+        const branchKey=r.shopId||"unassigned",branchName=branchNames.get(r.shopId)||"Unassigned";
+        add(maps.branch,`${sm.id}:${branchKey}`,`${sm.name} · ${branchName}`,"refunds",value);
+        const person=r.saleBy||r.by||"Unknown";
+        add(maps.person,person,person,"refunds",value)
+      })
+    });
+    const card=(label,value,detail)=>`<div class="stat"><small>${label}</small><b>${naira(value)}</b><em>${detail}</em></div>`;
+    $("ac_summary").innerHTML=card("Net revenue",total.revenue,`${total.sales} sales · ${total.refunds} refunds`)+card("Net cost of goods",total.cost,"after restocked returns")+card("Net profit",total.profit,"sales profit less refunds");
+    const render=(title,map)=>`<div class="panel wide"><h4>${title}</h4>${map.size?`<table><tr><th>Name</th><th>Sales</th><th>Refunds</th><th>Net revenue</th><th>Net cost</th><th>Net profit</th></tr>${[...map.values()].sort((a,b)=>a.label.localeCompare(b.label)).map(r=>`<tr><td>${esc(r.label)}</td><td>${r.sales}</td><td>${r.refunds}</td><td>${naira(r.revenue)}</td><td>${naira(r.cost)}</td><td><b>${naira(r.profit)}</b></td></tr>`).join("")}</table>`:'<p class="empty">No records in this period.</p>'}</div>`;
+    $("ac_reports").innerHTML=render("By supermarket",maps.supermarket)+render("By branch",maps.branch)+render("By person",maps.person)
+  }catch(e){console.error(e);if(my===acReq)$("ac_reports").innerHTML='<p class="empty">Could not load accounting data. Check your connection, Firestore rules, and indexes.</p>'}
+}
+$("ac_from").onchange=accountingLoad;$("ac_to").onchange=accountingLoad;
 
 // ================= analytics (admins) =================
 let anReq=0;
