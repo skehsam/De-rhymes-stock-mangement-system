@@ -6,6 +6,7 @@ import {firebaseConfig} from "./firebase-config.js";
 const app=initializeApp(firebaseConfig),auth=getAuth(app),db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
 const auth2=getAuth(initializeApp(firebaseConfig,"creator")); // only used to create accounts without logging the superadmin out
 const TENANT_COLLECTIONS=new Set(["categories","shops","products","batches","movements","sales","priceChanges","heldSales","refunds","settings"]);
+const DEFAULT_SUPERMARKET_NAME="De-Rhymes Nigeria Limited (Supermarket) Tanke";
 let supermarketId=localStorage.getItem("dr_supermarket")||"";
 const query=(base,...constraints)=>TENANT_COLLECTIONS.has(base.id)&&supermarketId
   ?firestoreQuery(base,where("supermarketId","==",supermarketId),...constraints)
@@ -25,7 +26,7 @@ async function runTx(fn){
       update:(r,d)=>{t.update(r,stampTenant(r,d));return tx},delete:r=>{t.delete(r);return tx}};
     return tx
   };
-  if(navigator.onLine)return runTransaction(db,t=>fn(scoped(t)));
+  if(navigator.onLine)return runTransaction(db,async t=>fn(scoped(t)));
   const wb=writeBatch(db),base={get:r=>getDoc(r),set:(r,d,o)=>wb.set(r,d,o),update:(r,d)=>wb.update(r,d),delete:r=>wb.delete(r)};
   const out=await fn(scoped(base));
   netUi(true);
@@ -54,6 +55,8 @@ const NEW_ACCOUNT_FEATURES=["dashboard"];
 let PERMISSIONS=new Set(DEFAULT_FEATURES),hideDashboardMoney=localStorage.getItem("dr_hide_dashboard_money")==="1";
 let dashRev=0;
 let SM=[],SH=[],ALLSH=[],shop="",ACC={all:true,shops:[],allSupermarkets:false,supermarkets:[]};
+let settingsTab="supermarketSettings";
+let catalogSyncedAt=0;
 const branchStorageKey=()=>`dr_branch_${supermarketId}`;
 const stampTenant=(ref,data)=>{
   const name=ref.parent?.id;
@@ -73,16 +76,23 @@ const inShop=(c,id)=>shopIdsOf(c).includes(id);
 const isAdmin=()=>["admin","superadmin"].includes(role);
 const isSuper=()=>role==="superadmin";
 const canFeature=id=>id==="dashboard"||isSuper()||PERMISSIONS.has(id);
-const allowedSupermarkets=()=>isSuper()||ACC.allSupermarkets?SM:SM.filter(s=>ACC.supermarkets.includes(s.id));
+const isDefaultSupermarket=s=>s?.id==="default"||s?.isDefault===true;
+const supermarketName=s=>isDefaultSupermarket(s)?DEFAULT_SUPERMARKET_NAME:String(s?.name||"");
+const allowedSupermarkets=()=>{
+  const allowed=isSuper()||ACC.allSupermarkets?SM:SM.filter(s=>ACC.supermarkets.includes(s.id));
+  const fallback=SM.find(isDefaultSupermarket);
+  return fallback&&!allowed.some(s=>s.id===fallback.id)?[fallback,...allowed]:allowed
+};
 function updateFeatureNav(){
   document.querySelectorAll("[data-perm]").forEach(b=>{b.hidden=!canFeature(b.dataset.perm)})
   const salesNav=document.querySelector('aside nav button[data-v="sales"]');
   if(salesNav)salesNav.hidden=!(canFeature("sales")||canFeature("sales_report")||canFeature("refunds"))
 }
 // Branch access is independent from feature access.
-const allowedShops=()=>isAdmin()||ACC.all?SH:SH.filter(s=>ACC.shops.includes(s.id));
-const inScope=sid=>shop?(sid===shop||(!sid&&(isAdmin()||ACC.all))):(isAdmin()||ACC.all||!SH.length);
-const rfScope=x=>shop?(x.shopId?x.shopId===shop:(x.items||[]).some(i=>prodOf(i.productId))):(isAdmin()||ACC.all||!SH.length);
+const allBranchesInScope=()=>isAdmin()||ACC.all||supermarketId==="default";
+const allowedShops=()=>allBranchesInScope()?SH:SH.filter(s=>ACC.shops.includes(s.id));
+const inScope=sid=>shop?(sid===shop||(!sid&&allBranchesInScope())):(allBranchesInScope()||!SH.length);
+const rfScope=x=>shop?(x.shopId?x.shopId===shop:(x.items||[]).some(i=>prodOf(i.productId))):(allBranchesInScope()||!SH.length);
 const titles={dashboard:"Dashboard",products:"Products",stockin:"Receive stock",stockout:"Stock out",movements:"Movements",pricing:"Pricing calculator",expiry:"Batches and expiry",settings:"Settings",product:"Product details",transactions:"Transactions",staff:"Staff accounts",sales:"Sales",accounting:"Accounting",analytics:"Analytics"};
 const subs={dashboard:"Today's stock position at a glance.",products:"Search, edit and archive the products you sell.",stockin:"Add a new product, or receive a new batch of an existing one.",stockout:"Record sales, damages, losses and corrections.",movements:"Every stock change, newest first.",pricing:"Work out selling prices from cost, markup, margin or category rules.",expiry:"Track batches and what is close to expiring.",settings:"Manage supermarkets, branches, categories, markup rules and expiry reminders.",product:"Everything about this product in one place.",transactions:"Search any day, week or month and export it as a CSV file.",staff:"Create accounts and choose their feature access.",sales:"Sell products, view receipts and review sales.",accounting:"Compare revenue, cost and profit by supermarket, branch and salesperson.",analytics:"How fast products sell, what earns the most, and where you lose money."};
 
@@ -111,23 +121,33 @@ $("themeToggle").onclick=()=>applyTheme(document.documentElement.dataset.theme==
 
 async function migrateLegacyRecords(defaultId){
   for(const name of TENANT_COLLECTIONS){
-    const snapshot=await getDocs(collection(db,name));
-    for(let i=0;i<snapshot.docs.length;i+=450){
-      const batch=writeBatch(db);
-      snapshot.docs.slice(i,i+450).filter(d=>!d.data().supermarketId)
-        .forEach(d=>batch.update(d.ref,{supermarketId:defaultId}));
-      if(snapshot.docs.slice(i,i+450).some(d=>!d.data().supermarketId))await batch.commit()
+    $("dashboard").innerHTML=`<p class="empty">Migrating legacy ${esc(name)} records to the default supermarket…</p>`;
+    try{
+      const snapshot=await getDocs(collection(db,name));
+      for(let i=0;i<snapshot.docs.length;i+=450){
+        const batch=writeBatch(db),chunk=snapshot.docs.slice(i,i+450);
+        chunk.filter(d=>!d.data().supermarketId)
+          .forEach(d=>batch.update(d.ref,{supermarketId:defaultId}));
+        if(chunk.some(d=>!d.data().supermarketId))await batch.commit()
+      }
+    }catch(e){
+      throw Object.assign(new Error(`Could not migrate ${name}: ${e?.message||String(e)}`),{code:e?.code||"migration/failed"})
     }
   }
-  const users=await getDocs(collection(db,"users"));
-  for(let i=0;i<users.docs.length;i+=450){
-    const batch=writeBatch(db),rows=users.docs.slice(i,i+450).filter(d=>{
-      const data=d.data();
-      return data.role==="superadmin"?data.allSupermarkets!==true:!Array.isArray(data.supermarkets)
-    });
-    rows.forEach(d=>batch.update(d.ref,d.data().role==="superadmin"
-      ?{allSupermarkets:true}:{supermarkets:[defaultId],allSupermarkets:false}));
-    if(rows.length)await batch.commit()
+  $("dashboard").innerHTML='<p class="empty">Updating supermarket access for user accounts…</p>';
+  try{
+    const users=await getDocs(collection(db,"users"));
+    for(let i=0;i<users.docs.length;i+=450){
+      const batch=writeBatch(db),rows=users.docs.slice(i,i+450).filter(d=>{
+        const data=d.data();
+        return data.role==="superadmin"?data.allSupermarkets!==true:!Array.isArray(data.supermarkets)
+      });
+      rows.forEach(d=>batch.update(d.ref,d.data().role==="superadmin"
+        ?{allSupermarkets:true}:{supermarkets:[defaultId],allSupermarkets:false}));
+      if(rows.length)await batch.commit()
+    }
+  }catch(e){
+    throw Object.assign(new Error(`Could not migrate user access: ${e?.message||String(e)}`),{code:e?.code||"migration/failed"})
   }
 }
 async function initializeSupermarkets(profile){
@@ -136,20 +156,25 @@ async function initializeSupermarkets(profile){
   if(!defaultDoc){
     if(!isSuper())throw new Error("The account owner must create the default supermarket first.");
     await runTx(t=>t.set(doc(db,"supermarkets","default"),{
-      name:"De Rhymes",isDefault:true,migrationComplete:false,createdAt:serverTimestamp()
+      name:DEFAULT_SUPERMARKET_NAME,isDefault:true,migrationComplete:false,createdAt:serverTimestamp()
     }));
     snapshot=await getDocs(collection(db,"supermarkets"));
     defaultDoc=snapshot.docs.find(d=>d.id==="default")
   }
   if(!defaultDoc)throw new Error("Could not initialize the default supermarket.");
-  if(!defaultDoc.data().migrationComplete){
-    if(!isSuper())throw new Error("The account owner must sign in once to move existing records into De Rhymes.");
+  if(isSuper()&&defaultDoc.data().name!==DEFAULT_SUPERMARKET_NAME){
+    await runTx(t=>t.update(doc(db,"supermarkets",defaultDoc.id),{name:DEFAULT_SUPERMARKET_NAME,updatedAt:serverTimestamp()}));
+    snapshot=await getDocs(collection(db,"supermarkets"));
+    defaultDoc=snapshot.docs.find(d=>d.id==="default")
+  }
+  if(defaultDoc.data().migrationComplete!==true){
+    if(!isSuper())throw new Error(`The account owner must sign in once to move existing records into ${DEFAULT_SUPERMARKET_NAME}.`);
     await migrateLegacyRecords(defaultDoc.id);
     await runTx(t=>t.update(doc(db,"supermarkets",defaultDoc.id),{migrationComplete:true,updatedAt:serverTimestamp()}));
     snapshot=await getDocs(collection(db,"supermarkets"));
   }
   SM=snapshot.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
-  const memberships=Array.isArray(profile.supermarkets)?profile.supermarkets:["default"];
+  const memberships=[...new Set([...(Array.isArray(profile.supermarkets)?profile.supermarkets:[]),"default"])];
   const allSupermarkets=isSuper()||profile.allSupermarkets===true;
   const allowed=allSupermarkets?SM:SM.filter(s=>memberships.includes(s.id));
   if(!allowed.length)throw new Error("No supermarket has been assigned to your account. Ask the account owner.");
@@ -191,12 +216,19 @@ onAuthStateChanged(auth,async u=>{user=u;$("login").hidden=!!u;$("app").hidden=!
       document.body.classList.toggle("super",isSuper());
       updateFeatureNav();
       await initializeSupermarkets(d);
+      supermarketUi();shopUi();show("dashboard");
       startHeldSalesSync(u.uid);
       const inventoryReady=startInventorySync();
       await Promise.all([load(),rcLoad(),inventoryReady]);
-      if(auth.currentUser?.uid!==u.uid)return;
-      show("dashboard")}
-    catch(e){console.error(e);toast("Could not load data. Check your Firebase rules and config.",true)}}});
+      if(auth.currentUser?.uid!==u.uid)return}
+    catch(e){
+      console.error(e);
+      const code=e?.code||"unknown",message=e?.message||"Unexpected startup error.";
+      $("dashboard").innerHTML=`<p class="empty">${code==="permission-denied"
+        ?"Data access was denied. Confirm this account's supermarket access and deployed Firestore rules."
+        :`Could not initialize supermarket data (${esc(code)}): ${esc(message)}`}</p>`;
+      toast(`Could not initialize supermarket data (${code}): ${message}`,true)
+    }}});
 
 // ---- helpers: packs, categories, expiry windows
 // Every product has an implicit base unit (qty 1). Extra packs are stored in p.packs as {name,qty,price?}, qty = base units inside.
@@ -212,6 +244,17 @@ const windowDays=p=>(Number(catOf(p)?.expiryMonths)||1)*30;
 const daysTo=b=>b.expiry?Math.ceil((b.expiry.toDate()-new Date())/864e5):null;
 const live=B=>B.filter(b=>b.qtyRemaining>0);
 const prodOf=id=>P.find(p=>p.id===id);
+const MISC_CATEGORY="Miscellaneous";
+const productCategory=p=>String(p?.category||"").trim()||MISC_CATEGORY;
+const incompleteProductFields=p=>{
+  const missing=[];
+  if(!String(p?.name||"").trim())missing.push("name");
+  if(!String(p?.category||"").trim())missing.push("category");
+  if(!String(p?.unit||"").trim())missing.push("base unit");
+  if(!(Number(p?.cost)>0))missing.push("cost");
+  if(!(Number(p?.price)>0))missing.push("retail price");
+  return missing
+};
 const batchWindow=b=>windowDays(prodOf(b.productId));
 const TEST={"<":(c,v)=>c<v,"<=":(c,v)=>c<=v,">":(c,v)=>c>v,">=":(c,v)=>c>=v,"=":(c,v)=>c===v,"<>":(c,v)=>c!==v};
 // returns {retail, wholesale} (either may be null) or null when nothing matches
@@ -277,10 +320,11 @@ function applyInventoryData(){
   if(!catalogDataReady)return;
   const okShops=allowedShops();
   if(shop&&!okShops.some(x=>x.id===shop)){shop="";localStorage.removeItem(branchStorageKey())}
-  if(!isAdmin()&&!ACC.all&&!shop&&okShops.length){shop=okShops[0].id;localStorage.setItem(branchStorageKey(),shop)}
-  const noAccess=!isAdmin()&&!ACC.all&&SH.length>0&&!shop;
+  if(!allBranchesInScope()&&!shop&&okShops.length){shop=okShops[0].id;localStorage.setItem(branchStorageKey(),shop)}
+  const noAccess=!allBranchesInScope()&&SH.length>0&&!shop;
   const names=new Set(C.filter(x=>!shop||inShop(x,shop)).map(x=>x.name));
-  P=noAccess?[]:PA.filter(x=>!shop||names.has(x.category)||!x.category);
+  const hasMiscCategory=C.some(x=>x.name===MISC_CATEGORY);
+  P=noAccess?[]:PA.filter(x=>!shop||names.has(x.category)||!x.category||(!hasMiscCategory&&x.category===MISC_CATEGORY));
   const ids=new Set(P.map(x=>x.id));
   B=ALLB.filter(x=>ids.has(x.productId));
   supermarketUi();shopUi();fillCats($("p_category").value);badges();
@@ -290,6 +334,7 @@ async function load(){
   let p,b,c,s;
   if(inventoryLive)[c,s]=await Promise.all([getDocs(query(collection(db,"categories"))),getDocs(query(collection(db,"shops")))]);
   else[p,b,c,s]=await Promise.all([getDocs(query(collection(db,"products"))),getDocs(query(collection(db,"batches"))),getDocs(query(collection(db,"categories"))),getDocs(query(collection(db,"shops")))]);
+  catalogSyncedAt=Date.now();
   SH=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
   C=c.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
   if(p)PA=p.docs.map(d=>({id:d.id,...d.data()})).filter(x=>!x.archived);
@@ -336,7 +381,7 @@ function refreshStockViews(){
   else if(active==="sales"){
     slListDraw();
     const p=prodOf($("sl_p").value);
-    if(p){$("sl_card").innerHTML=`<b>${esc(p.name)}</b><small>${esc(p.sku)} · ${esc(p.category)} · ${p.stock} ${esc(p.unit)} in stock</small>`;slHint()}
+    if(p){$("sl_card").innerHTML=`<b>${esc(p.name)}</b><small>${esc(p.sku)} · ${esc(productCategory(p))} · ${p.stock} ${esc(p.unit)} in stock</small>`;slHint()}
   }else if(active==="stockin"){
     const p=prodOf($("in_p").value);if(p)$("in_i").textContent=`In stock: ${p.stock} ${p.unit}`
   }else if(active==="stockout"&&$("out_p").value)outHint()
@@ -346,8 +391,10 @@ function badges(){
   const set=(id,v)=>{$(id).hidden=!v;$(id).textContent=v};set("bLow",n);set("bExp",e)}
 function fillCats(keep,extra){
   const names=C.filter(c=>!shop||inShop(c,shop)).map(c=>c.name);if(extra&&!names.includes(extra))names.push(extra);
+  if(!C.some(c=>c.name===MISC_CATEGORY)&&!names.includes(MISC_CATEGORY))names.push(MISC_CATEGORY);
   $("p_category").innerHTML=`<option value="">${C.length?"Select category":"No categories yet, add one in Settings"}</option>`+names.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join("");
-  if(keep&&names.includes(keep))$("p_category").value=keep}
+  if(keep&&names.includes(keep))$("p_category").value=keep;
+  else if(!keep)$("p_category").value=MISC_CATEGORY}
 
 // ---- nav
 function show(v){
@@ -360,15 +407,22 @@ function show(v){
   document.querySelectorAll("main>section").forEach(s=>s.classList.toggle("on",s.id===v));
   document.querySelectorAll("aside nav button").forEach(b=>b.classList.toggle("on",b.dataset.v===(v==="product"?"products":v)));
   $("title").textContent=titles[v];$("sub").textContent=subs[v];$("side").classList.remove("open");
-  ({dashboard:dash,products:prodTable,product:prodDetail,movements:moves,transactions:txView,expiry:expiry,pricing:calc,settings:settingsView,staff:staffView,sales:salesView,accounting:accountingView,analytics:anView})[v]?.()}
-const go=async v=>{try{await load()}catch(e){toast("Could not refresh data.",true)}show(v)};
+  const render=({dashboard:dash,products:prodTable,product:prodDetail,movements:moves,transactions:txView,expiry:expiry,pricing:calc,settings:settingsView,staff:staffView,sales:salesView,accounting:accountingView,analytics:anView})[v];
+  const result=render?.();
+  if(result?.catch)result.catch(e=>{console.error(e);toast(`Could not load ${titles[v]||"this page"}. Check your connection and permissions.`,true)})}
+const go=async v=>{
+  if(!catalogDataReady||!inventoryLive||Date.now()-catalogSyncedAt>30000){
+    try{await load()}catch(e){toast("Could not refresh data.",true)}
+  }
+  show(v)
+};
 // ---- supermarkets and branches
 function supermarketUi(){
   const allowed=allowedSupermarkets();
-  $("supermarketSel").innerHTML=allowed.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  $("supermarketSel").innerHTML=allowed.map(s=>`<option value="${s.id}">${esc(supermarketName(s))}</option>`).join("");
   $("supermarketSel").value=supermarketId
 }
-function shopUi(){$("shopSel").innerHTML=((isAdmin()||ACC.all)?'<option value="">All branches</option>':"")+allowedShops().map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");$("shopSel").value=shop}
+function shopUi(){$("shopSel").innerHTML=(allBranchesInScope()?'<option value="">All branches</option>':"")+allowedShops().map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");$("shopSel").value=shop}
 $("supermarketSel").onchange=async()=>{
   const next=$("supermarketSel").value;
   if(!allowedSupermarkets().some(s=>s.id===next)||next===supermarketId)return;
@@ -397,7 +451,8 @@ $("shopSel").onchange=()=>{const next=$("shopSel").value;
   if(CART.length&&!confirm("Changing branch clears the current cart. Continue?")){$("shopSel").value=shop;return}
   shop=next;localStorage.setItem(branchStorageKey(),shop);
   CART=[];
-  const v=document.querySelector("main>section.on")?.id||"dashboard";go(v==="product"?"products":v)};
+  applyInventoryData();
+  const v=document.querySelector("main>section.on")?.id||"dashboard";show(v==="product"?"products":v)};
 const shCatDraw=on=>{on=new Set(on);$("shCatList").innerHTML=C.length?C.map(c=>`<label><input type="checkbox" class="sh_c" value="${c.id}"${on.has(c.id)?" checked":""}> ${esc(c.name)}</label>`).join(""):'<small class="hint">No categories yet. Add them below, then edit this branch to tick them.</small>'};
 const csSel=()=>[...document.querySelectorAll("#cs_shops input:checked")].map(i=>i.value);
 const csShopsDraw=on=>{on=new Set(on);$("cs_shops").innerHTML=SH.length?SH.map(s=>`<label><input type="checkbox" value="${s.id}"${on.has(s.id)?" checked":""}> ${esc(s.name)}</label>`).join(""):'<small class="hint">No branches yet. Create a branch first.</small>'};
@@ -438,6 +493,8 @@ const DAYS=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 const chart=s=>{const mx=Math.max(1,...s.flat());return `<div class="chart">${DAYS.map((d,i)=>`<div class="col"><div class="bars">${s.map((a,k)=>`<i class="c${k}" style="height:${Math.max(a[i]/mx*100,1.2)}%" title="${a[i]}"></i>`).join("")}</div><small>${d}</small></div>`).join("")}</div>`};
 async function dash(){
   const rev=++dashRev;
+  if(!catalogDataReady){$("dashboard").innerHTML='<p class="empty">Loading dashboard…</p>';return}
+  $("dashboard").innerHTML='<p class="empty">Loading dashboard…</p>';
   const low=P.filter(isLow),out=P.filter(isOut);
   const lb=live(B).filter(b=>b.expiry),exp=lb.filter(b=>daysTo(b)<0),soon=lb.filter(b=>daysTo(b)>=0&&daysTo(b)<=batchWindow(b));
   const financialAccess=canFeature("accounting");
@@ -446,7 +503,19 @@ async function dash(){
   const cat={};if(financialAccess)P.forEach(p=>cat[p.category]=(cat[p.category]||0)+p.stock*p.cost);
   const cats=Object.entries(cat).sort((a,b)=>b[1]-a[1]),cmax=Math.max(1,...cats.map(c=>c[1]));
   const ws=new Date();ws.setHours(0,0,0,0);ws.setDate(ws.getDate()-ws.getDay());
-  const m=await getDocs(query(collection(db,"movements"),where("at",">=",Timestamp.fromDate(ws)),orderBy("at","desc")));
+  let m;
+  try{m=await getDocs(query(collection(db,"movements"),where("at",">=",Timestamp.fromDate(ws)),orderBy("at","desc")))}
+  catch(e){
+    console.error(e);
+    if(rev===dashRev)$("dashboard").innerHTML=`<p class="empty">${e.code==="permission-denied"
+      ?"Dashboard access was denied. Deploy the updated Firestore rules and confirm this account's permissions."
+      :e.code==="failed-precondition"
+        ?"A Firestore index is missing or still building. Deploy firestore.indexes.json and wait for the index to finish building."
+        :e.code==="unavailable"
+          ?"Firestore is unavailable. Check your connection and try again."
+          :`Could not load dashboard data (${esc(e.code||"unknown error")}). Check your connection and Firestore indexes.`}</p>`;
+    return
+  }
   if(rev!==dashRev)return;
   const mv=m.docs.map(d=>d.data()).filter(x=>!shop||prodOf(x.productId));
   const inn=Array(7).fill(0),outq=Array(7).fill(0);
@@ -477,17 +546,17 @@ function prodTable(){
   const q=$("pSearch").value.toLowerCase();
   const cnt={all:P.length,low:P.filter(isLow).length,out:P.filter(isOut).length};
   document.querySelectorAll("#pChips button").forEach(b=>{b.classList.toggle("on",b.dataset.f===pf);b.setAttribute("aria-pressed",b.dataset.f===pf);b.querySelector("b").textContent=cnt[b.dataset.f]});
-  const rows=P.filter(p=>[p.name,p.sku,p.barcode,p.category].join(" ").toLowerCase().includes(q))
+  const rows=P.filter(p=>[p.name,p.sku,p.barcode,productCategory(p)].join(" ").toLowerCase().includes(q))
     .filter(p=>pf==="low"?isLow(p):pf==="out"?isOut(p):true)
     .sort((a,b)=>{const x=a[sort.k]??"",y=b[sort.k]??"";return(typeof x==="string"?x.toLowerCase()>y.toLowerCase():x>y)?sort.d:-sort.d});
   const th=(k,l)=>`<th data-k="${k}" aria-sort="${sort.k===k?(sort.d>0?"ascending":"descending"):"none"}">${l}${sort.k===k?(sort.d>0?" ▲":" ▼"):""}</th>`;
   $("pTable").innerHTML=rows.length?`<table><tr>${th("name","Name")}${th("sku","SKU")}${th("category","Category")}<th>Packs</th>${th("cost","Cost")}${th("price","Price")}${th("stock","Stock")}<th>Min</th><th></th></tr>`+
-    rows.map(p=>`<tr><td><button type="button" class="plink" data-o="${p.id}">${esc(p.name)}</button></td><td>${esc(p.sku)}</td><td>${esc(p.category)}</td>
+    rows.map(p=>{const missing=incompleteProductFields(p);return`<tr><td><button type="button" class="plink" data-o="${p.id}">${esc(p.name)}</button>${missing.length?` <span class="tag t-warn" title="Missing: ${esc(missing.join(", "))}">Incomplete</span>`:""}</td><td>${esc(p.sku)}</td><td>${esc(productCategory(p))}</td>
     <td>${packsOf(p).slice(1).map(x=>`${esc(x.name)} ×${x.qty}`).join(", ")||"—"}</td>
     <td>${naira(p.cost)}</td><td>${naira(p.price)}${cpy(p.price)}</td>
     <td>${p.stock} ${esc(p.unit)} ${isOut(p)?'<span class="tag t-bad">Out</span>':isLow(p)?'<span class="tag t-warn">Low</span>':""}</td>
     <td>${minOf(p)}</td>
-    <td>${canFeature("products")?`<button class="btn sm ghost" data-e="${p.id}">Edit</button> <button class="btn sm ghost" data-a="${p.id}">Archive</button>`:""}</td></tr>`).join("")+"</table>":`<p class="empty">${P.length?"No products match your search or filter.":"No products yet. Add your first one from Receive stock."}</p>`;
+    <td>${canFeature("products")?`<button class="btn sm ghost" data-e="${p.id}">Edit</button> <button class="btn sm ghost" data-a="${p.id}">Archive</button>`:""}</td></tr>`}).join("")+"</table>":`<p class="empty">${P.length?"No products match your search or filter.":"No products yet. Add your first one from Receive stock."}</p>`;
   $("pTable").querySelectorAll("th[data-k]").forEach(h=>h.onclick=()=>{sort={k:h.dataset.k,d:sort.k===h.dataset.k?-sort.d:1};prodTable()});
   $("pTable").querySelectorAll("[data-o]").forEach(b=>b.onclick=()=>openProduct(b.dataset.o));
   $("pTable").querySelectorAll("[data-e]").forEach(b=>b.onclick=()=>edit(b.dataset.e));
@@ -513,6 +582,8 @@ async function prodDetail(){
   const soonQty=lv.filter(b=>daysTo(b)>=0&&daysTo(b)<=win).reduce((s,b)=>s+b.qtyRemaining,0);
   const next=lv.filter(b=>daysTo(b)>=0).sort((a,b)=>a.expiry.seconds-b.expiry.seconds)[0];
   const margin=p.price>0?((p.price-p.cost)/p.price*100):null;
+  const missing=incompleteProductFields(p);
+  const incompleteTag=missing.length?`<span class="tag t-warn" title="Missing: ${esc(missing.join(", "))}">Incomplete</span>`:"";
   const st=(l,v,sub,t="b",c="")=>`<div class="stat ${t} ${c}"><small>${l}</small><b>${v}</b><em>${sub||"&nbsp;"}</em></div>`;
   const status=isOut(p)?'<span class="tag t-bad">Out of stock</span>':isLow(p)?'<span class="tag t-warn">Low stock</span>':'<span class="tag t-ok">In stock</span>';
   const packs=packsOf(p).slice(1);
@@ -521,7 +592,7 @@ async function prodDetail(){
   const bn={};B.forEach(b=>bn[b.id]=b.batchNo);
 
   $("product").innerHTML=`
-  <div class="pd-top"><button class="btn ghost" id="pd_back">← Back to products</button><span class="sp"></span>
+  <div class="pd-top"><button class="btn ghost" id="pd_back">← Back to products</button>${incompleteTag}<span class="sp"></span>
     ${canFeature("stockin")?'<button class="btn ghost" id="pd_in">+ Receive stock</button>':""}${canFeature("stockout")?'<button class="btn ghost" id="pd_out">Stock out</button>':""}
     ${canFeature("products")?'<button class="btn" id="pd_edit">Edit product</button>':""}</div>
   <div class="stats">
@@ -538,7 +609,7 @@ async function prodDetail(){
   <div class="card"><dl class="pd-info">
     <div><dt>SKU</dt><dd>${esc(p.sku)||"—"}</dd></div>
     <div><dt>Barcode</dt><dd>${esc(p.barcode)||"—"}</dd></div>
-    <div><dt>Category</dt><dd>${esc(p.category)||"—"}</dd></div>
+    <div><dt>Category</dt><dd>${esc(productCategory(p))}</dd></div>
     <div><dt>Supplier</dt><dd>${esc(p.supplier)||"—"}</dd></div>
     <div><dt>Base unit</dt><dd>${esc(p.unit)}</dd></div>
     <div><dt>Minimum stock</dt><dd>${minOf(p)} ${esc(p.unit)}</dd></div>
@@ -667,7 +738,7 @@ $("pForm").onsubmit=e=>{e.preventDefault();guard($("pSave"),async()=>{
 // ---- product search picker (Stock in, Stock out, Pricing)
 function picker(sid,hid,rid,iid,onPick,onClear){
   const s=$(sid),h=$(hid),r=$(rid),i=$(iid);
-  const hit=q=>{q=q.trim().toLowerCase();return(q?P.filter(p=>[p.name,p.sku,p.barcode,p.category].join(" ").toLowerCase().includes(q)):P).slice(0,8)};
+  const hit=q=>{q=q.trim().toLowerCase();return(q?P.filter(p=>[p.name,p.sku,p.barcode,productCategory(p)].join(" ").toLowerCase().includes(q)):P).slice(0,8)};
   const choose=p=>{h.value=p.id;s.value=`${p.name} (${p.sku})`;r.hidden=true;
     i.textContent=`In stock: ${p.stock} ${p.unit}`;onPick?.(p)};
   const clear=()=>{h.value="";i.textContent="";r.hidden=true;onClear?.()};
@@ -696,7 +767,7 @@ function renderStockImport(){
   $("inImportSearchLabel").hidden=!importedStockRows.length;
   $("inImportBatch").hidden=!importedStockRows.length;
   const category=$("inImportCategory"),keep=category.value;
-  category.innerHTML=`<option value="">No category</option>`+[...$("p_category").options].filter(o=>o.value).map(o=>`<option value="${esc(o.value)}">${esc(o.textContent)}</option>`).join("");
+  category.innerHTML=`<option value="${MISC_CATEGORY}">${MISC_CATEGORY}</option>`+[...$("p_category").options].filter(o=>o.value&&o.value!==MISC_CATEGORY).map(o=>`<option value="${esc(o.value)}">${esc(o.textContent)}</option>`).join("");
   if(keep&&[...category.options].some(o=>o.value===keep))category.value=keep;
   if(!importedStockRows.length){box.innerHTML="";return}
   const query=$("inImportSearch").value.trim().toLowerCase();
@@ -868,7 +939,7 @@ $("inImportBatchAdd").onclick=()=>guard($("inImportBatchAdd"),async()=>{
     const retail=importedNumber(importedValue(row,"retail")),wholesale=importedNumber(importedValue(row,"wholesale"));
     if(retail!==null&&(!Number.isFinite(retail)||retail<0)||wholesale!==null&&(!Number.isFinite(wholesale)||wholesale<0))throw new Error(`Row ${row.sourceRow}: retail and wholesale prices must be zero or greater.`);
     const rowCategory=importedValue(row,"category").trim();
-    const category=C.find(c=>c.name.toLowerCase()===rowCategory.toLowerCase())?.name||defaultCategory||existing?.category||"";
+    const category=C.find(c=>c.name.toLowerCase()===rowCategory.toLowerCase())?.name||defaultCategory||existing?.category||MISC_CATEGORY;
     const unit=importedValue(row,"unit").trim()||defaultUnit||existing?.unit||"";
     const supplier=importedValue(row,"supplier").trim()||existing?.supplier||"";
     const pref=existing?doc(db,"products",existing.id):doc(collection(db,"products")),units=r6(qty),unitCost=cost??(existing?.cost||0);
@@ -1075,7 +1146,7 @@ const ruleText=c=>{const e=v=>v===""||v==null;
   return [...(c.rules||[]).map(r=>`cost ${r.op} ${Number(r.value).toLocaleString("en-NG")} → retail ${r.markup}%${e(r.wholesale)?"":`, wholesale ${r.wholesale}%`}`),
   e(c.defaultMarkup)&&e(c.defaultWholesale)?"":`otherwise retail ${e(c.defaultMarkup)?"none":c.defaultMarkup+"%"}, wholesale ${e(c.defaultWholesale)?"none":c.defaultWholesale+"%"}`].filter(Boolean).join("; ")||"No rules"};
 function settingsView(){
-  shopsView();rcFill(RC);supermarketsView();
+  shopsView();rcFill(RC);supermarketsView();settingsTabsView();
   $("csList").innerHTML=C.length?"<table><tr><th>Category</th><th>Branches</th><th>Markup rules</th><th>Discount</th><th>Minimum stock</th><th>Expiry reminder</th><th>Products</th><th></th></tr>"+C.map(c=>`<tr><td>${esc(c.name)}</td><td style="white-space:normal">${esc(shopIdsOf(c).map(id=>SH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"Unassigned")}</td><td style="white-space:normal">${esc(ruleText(c))}</td><td>${c.discountType==="percent"?`${c.discountValue}% off`:c.discountType==="fixed"?`${naira(c.discountValue)} off per sold unit`:"—"}</td><td>${c.minStock===""||c.minStock==null?"Not set":c.minStock}</td><td>${c.expiryMonths} mo before</td><td>${PA.filter(p=>p.category===c.name).length}</td>
     <td><button class="btn sm ghost" data-ce="${c.id}">Edit</button> <button class="btn sm ghost" data-cd="${c.id}">Delete</button></td></tr>`).join("")+"</table>":'<p class="empty">No categories yet. Add your first one above.</p>';
   $("csList").querySelectorAll("[data-ce]").forEach(b=>b.onclick=()=>{const c=C.find(x=>x.id===b.dataset.ce);
@@ -1088,12 +1159,88 @@ function settingsView(){
     await runTx(async t=>t.delete(doc(db,"categories",c.id)));
     await load();settingsView();toast("Category deleted")}));
 }
+function settingsTabsView(){
+  const panels=[...document.querySelectorAll("[data-settings-panel]")];
+  const tabs=[...document.querySelectorAll("[data-settings-tab]")];
+  const available=panels.filter(p=>p.id!=="supermarketSettings"||isSuper());
+  tabs.forEach(b=>{b.hidden=!available.some(p=>p.id===b.dataset.settingsTab)});
+  if(!available.some(p=>p.id===settingsTab))settingsTab=available[0]?.id||"";
+  panels.forEach(p=>{p.hidden=p.id!==settingsTab||p.id==="supermarketSettings"&&!isSuper()});
+  tabs.forEach(b=>{
+    const active=b.dataset.settingsTab===settingsTab;
+    b.classList.toggle("on",active);b.setAttribute("aria-current",active?"page":"false")
+  })
+}
+document.querySelector(".settings-tabs").addEventListener("click",e=>{
+  const button=e.target.closest("[data-settings-tab]");
+  if(!button||button.hidden)return;
+  settingsTab=button.dataset.settingsTab;settingsTabsView()
+});
 function supermarketsView(){
   const box=$("supermarketSettings");
   box.hidden=!isSuper();
   if(!isSuper())return;
-  $("supermarketList").innerHTML=SM.length?`<table><tr><th>Supermarket</th><th>Status</th></tr>${SM.map(s=>`<tr><td>${esc(s.name)}</td><td>${s.id===supermarketId?"Active":"Available"}</td></tr>`).join("")}</table>`:'<p class="empty">No supermarkets yet.</p>'
+  $("supermarketList").innerHTML=SM.length?`<table><tr><th>Supermarket</th><th>Status</th><th></th></tr>${SM.map(s=>{
+    const legacy=isDefaultSupermarket(s);
+    return`<tr><td>${esc(supermarketName(s))}${legacy?' <span class="tag t-ok">Original · legacy data</span>':""}</td><td>${s.id===supermarketId?"Active":"Available"}</td>
+      <td>${legacy?"Protected":`<button type="button" class="btn sm ghost" data-sm-delete="${s.id}">Delete</button>`}</td></tr>`
+  }).join("")}</table>`:'<p class="empty">No supermarkets yet.</p>'
 }
+async function deleteSupermarketData(id){
+  const branches=await getDocs(firestoreQuery(collection(db,"shops"),where("supermarketId","==",id)));
+  const branchIds=new Set(branches.docs.map(d=>d.id));
+  for(const name of TENANT_COLLECTIONS){
+    while(true){
+      const snapshot=await getDocs(firestoreQuery(collection(db,name),where("supermarketId","==",id),limit(450)));
+      if(snapshot.empty)break;
+      const batch=writeBatch(db);
+      snapshot.docs.forEach(d=>batch.delete(d.ref));
+      await batch.commit()
+    }
+  }
+  const users=await getDocs(collection(db,"users"));
+  for(let i=0;i<users.docs.length;i+=450){
+    const batch=writeBatch(db),updates=users.docs.slice(i,i+450).filter(d=>{
+      const data=d.data();
+      return(Array.isArray(data.supermarkets)&&data.supermarkets.includes(id))
+        ||(Array.isArray(data.shops)&&data.shops.some(shopId=>branchIds.has(shopId)))
+    });
+    updates.forEach(d=>{
+      const data=d.data(),update={};
+      if(Array.isArray(data.supermarkets)&&data.supermarkets.includes(id))
+        update.supermarkets=data.supermarkets.filter(supermarketId=>supermarketId!==id);
+      if(Array.isArray(data.shops)&&data.shops.some(shopId=>branchIds.has(shopId)))
+        update.shops=data.shops.filter(shopId=>!branchIds.has(shopId));
+      batch.update(d.ref,update)
+    });
+    if(updates.length)await batch.commit()
+  }
+  await runTx(t=>t.delete(doc(db,"supermarkets",id)))
+}
+async function deleteSupermarket(id){
+  if(!isSuper())throw new Error("Only the account owner can delete a supermarket.");
+  const target=SM.find(s=>s.id===id);
+  if(!target)throw new Error("Supermarket not found.");
+  if(id==="default"||target.isDefault===true)throw new Error("The original supermarket contains the legacy data and cannot be deleted.");
+  const remaining=SM.filter(s=>s.id!==id);
+  if(!remaining.length)throw new Error("At least one supermarket must remain.");
+  if(!confirm(`Permanently delete "${target.name}" and all its branches, products, stock, sales, and history? This cannot be undone.`))return;
+  if(supermarketId===id){
+    const next=remaining.find(s=>s.id==="default"||s.isDefault===true)||remaining[0];
+    $("supermarketSel").value=next.id;
+    await $("supermarketSel").onchange();
+    if(supermarketId!==next.id)throw new Error("Switch to another supermarket before deleting this one.");
+  }
+  await deleteSupermarketData(id);
+  SM=SM.filter(s=>s.id!==id);
+  localStorage.removeItem(`dr_branch_${id}`);
+  supermarketUi();supermarketsView();
+  toast("Supermarket and its data deleted")
+}
+$("supermarketList").addEventListener("click",e=>{
+  const button=e.target.closest("[data-sm-delete]");
+  if(button)guard(button,()=>deleteSupermarket(button.dataset.smDelete))
+});
 $("supermarketForm").onsubmit=e=>{e.preventDefault();guard($("supermarketSave"),async()=>{
   if(!isSuper())throw new Error("Only the account owner can add a supermarket.");
   const name=$("supermarketName").value.trim();
@@ -1241,15 +1388,15 @@ function slFill(){
 packSel("sl_u",null);
 const SL_EMPTY='<p class="empty">Select an item to be purchased from the list on your left side</p>';
 function slListDraw(){const q=$("sl_s").value.trim().toLowerCase(),sel=$("sl_p").value;
-  const m=P.filter(p=>!q||[p.name,p.sku,p.barcode,p.category].join(" ").toLowerCase().includes(q)).sort((a,b)=>String(a.name).localeCompare(String(b.name))).slice(0,200);
+  const m=P.filter(p=>!q||[p.name,p.sku,p.barcode,productCategory(p)].join(" ").toLowerCase().includes(q)).sort((a,b)=>String(a.name).localeCompare(String(b.name))).slice(0,200);
   $("sl_list").innerHTML=m.length?m.map(p=>`<button type="button" data-id="${p.id}" class="${p.id===sel?"on":""}${isOut(p)?" out":""}">${esc(p.name)}<small>${p.stock} ${esc(p.unit)}${p.price>0?" · "+naira(p.price):""}</small></button>`).join(""):'<p class="empty">No matching product.</p>'}
 function slPick(p){if(!p)return;$("sl_p").value=p.id;packSel("sl_u",p);
-  $("sl_card").innerHTML=`<b>${esc(p.name)}</b><small>${esc(p.sku)} · ${esc(p.category)} · ${p.stock} ${esc(p.unit)} in stock</small>`;
+  $("sl_card").innerHTML=`<b>${esc(p.name)}</b><small>${esc(p.sku)} · ${esc(productCategory(p))} · ${p.stock} ${esc(p.unit)} in stock</small>`;
   slFill();slListDraw();$("sl_q").focus();$("sl_q").select()}
 function slReset(){$("sl_p").value="";$("sl_s").value="";packSel("sl_u",null);$("sl_pr").value="";$("sl_q").value=1;$("sl_i").textContent="";$("sl_card").innerHTML=SL_EMPTY;slListDraw();$("sl_s").focus()}
 $("sl_s").oninput=slListDraw;
 $("sl_s").onkeydown=e=>{if(e.key!=="Enter")return;e.preventDefault();const q=$("sl_s").value.trim().toLowerCase();if(!q)return;
-  const ex=P.find(p=>[p.sku,p.barcode].some(v=>v&&String(v).toLowerCase()===q)),m=P.filter(p=>[p.name,p.sku,p.barcode,p.category].join(" ").toLowerCase().includes(q));
+  const ex=P.find(p=>[p.sku,p.barcode].some(v=>v&&String(v).toLowerCase()===q)),m=P.filter(p=>[p.name,p.sku,p.barcode,productCategory(p)].join(" ").toLowerCase().includes(q));
   slPick(ex||(m.length===1?m[0]:null))};
 $("sl_list").onclick=e=>{const b=e.target.closest("button");if(b)slPick(prodOf(b.dataset.id))};
 $("sl_u").addEventListener("change",slFill);$("sl_t").addEventListener("change",slFill);$("sl_q").addEventListener("input",slHint);
@@ -1546,8 +1693,14 @@ const USER_ERR="Username must be 3 to 20 characters: letters, numbers, dot, dash
 let U=[];
 const accountFeatures=u=>Array.isArray(u.permissions)?u.permissions:u.role==="admin"?FEATURES.map(f=>f.id):DEFAULT_FEATURES;
 const featureNames=u=>u.role==="superadmin"?"Owner":(accountFeatures(u).map(id=>FEATURES.find(f=>f.id===id)?.label).filter(Boolean).join(", ")||"None");
-const shopNames=u=>u.role==="admin"||u.role==="superadmin"||u.allShops===true||!Array.isArray(u.shops)?"All branches":(u.shops.map(id=>ALLSH.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"None");
-const supermarketNames=u=>u.role==="superadmin"||u.allSupermarkets===true||!Array.isArray(u.supermarkets)?"All supermarkets":(u.supermarkets.map(id=>SM.find(s=>s.id===id)?.name).filter(Boolean).join(", ")||"None");
+const shopNames=u=>{
+  if(u.role==="admin"||u.role==="superadmin"||u.allShops===true||!Array.isArray(u.shops))return"All branches";
+  const defaultName=supermarketName(SM.find(isDefaultSupermarket));
+  const branches=u.shops.map(id=>ALLSH.find(s=>s.id===id)).filter(s=>s&&s.supermarketId!=="default").map(s=>s.name);
+  return[ `All branches in ${defaultName}`,...branches].join(", ")
+};
+const supermarketNames=u=>u.role==="superadmin"||u.allSupermarkets===true||!Array.isArray(u.supermarkets)?"All supermarkets":
+  [...new Set([...u.supermarkets,"default"])].map(id=>supermarketName(SM.find(s=>s.id===id))).filter(Boolean).join(", ");
 function stPermissionsDraw(selected=NEW_ACCOUNT_FEATURES,locked=false){
   const picked=new Set(selected);
   $("stPermissions").innerHTML=FEATURES.map(f=>`<label><input type="checkbox" class="st_perm" value="${f.id}"${picked.has(f.id)||f.id==="dashboard"?" checked":""}${f.id==="dashboard"||locked?" disabled":""}> ${esc(f.label)}</label>`).join("");
@@ -1555,16 +1708,26 @@ function stPermissionsDraw(selected=NEW_ACCOUNT_FEATURES,locked=false){
 const stSupermarketsSelected=()=>[...document.querySelectorAll("#stSupermarkets input:checked")].map(i=>i.value);
 function stSupermarketsDraw(all=false,selected=[supermarketId]){
   $("st_allSupermarkets").checked=all;
-  $("stSupermarkets").innerHTML=allowedSupermarkets().map(s=>`<label><input type="checkbox" class="st_sm" value="${s.id}"${selected.includes(s.id)?" checked":""}${all?" disabled":""}> ${esc(s.name)}</label>`).join("")||'<small class="hint">No supermarkets are available.</small>';
+  $("stSupermarkets").innerHTML=allowedSupermarkets().map(s=>{
+    const required=s.id==="default";
+    return`<label><input type="checkbox" class="st_sm" value="${s.id}"${selected.includes(s.id)||required?" checked":""}${all||required?" disabled":""}> ${esc(supermarketName(s))}${required?" <small>Required</small>":""}</label>`
+  }).join("")||'<small class="hint">No supermarkets are available.</small>';
 }
 function stAccessDraw(all=false,sel=[]){
   $("st_all").checked=all;
   const selectedSupermarkets=new Set($("st_allSupermarkets").checked?allowedSupermarkets().map(s=>s.id):stSupermarketsSelected());
   const branches=ALLSH.filter(s=>selectedSupermarkets.has(s.supermarketId));
-  $("stShops").innerHTML=branches.length?branches.map(s=>`<label><input type="checkbox" class="st_s" value="${s.id}"${sel.includes(s.id)?" checked":""}${all?" disabled":""}> ${esc(s.name)} <small>${esc(SM.find(x=>x.id===s.supermarketId)?.name||"")}</small></label>`).join(""):'<small class="hint">No branches in the selected supermarkets yet.</small>';
+  $("stShops").innerHTML=branches.length?branches.map(s=>{
+    const required=s.supermarketId==="default";
+    return`<label><input type="checkbox" class="st_s" value="${s.id}"${sel.includes(s.id)||required?" checked":""}${all||required?" disabled":""}${required?' data-default-branch="true"':""}> ${esc(s.name)} <small>${esc(SM.find(x=>x.id===s.supermarketId)?.name||"")}${required?" · Required":""}</small></label>`
+  }).join(""):'<small class="hint">No branches in the selected supermarkets yet.</small>';
 }
 function stFormReset(){$("stForm").reset();$("st_id").value="";$("st_pw").required=true;$("st_pwl").hidden=false;$("st_email").disabled=false;$("st_all").disabled=false;$("st_allSupermarkets").disabled=false;$("stSave").textContent="Create account";$("stCancel").hidden=true;stSupermarketsDraw(false,[supermarketId]);stPermissionsDraw();stAccessDraw(false,[])}
-$("st_all").onchange=()=>document.querySelectorAll("#stShops input").forEach(i=>{i.disabled=$("st_all").checked;if($("st_all").checked)i.checked=false});
+$("st_all").onchange=()=>document.querySelectorAll("#stShops input").forEach(i=>{
+  const required=i.dataset.defaultBranch==="true";
+  i.disabled=$("st_all").checked||required;
+  i.checked=required?true:$("st_all").checked?false:i.checked
+});
 $("st_allSupermarkets").onchange=()=>{const all=$("st_allSupermarkets").checked;document.querySelectorAll("#stSupermarkets input").forEach(i=>i.disabled=all);stAccessDraw($("st_all").checked,[])};
 $("stSupermarkets").addEventListener("change",()=>{const selected=new Set(stSupermarketsSelected());document.querySelectorAll("#stShops input").forEach(i=>{if(!ALLSH.some(s=>s.id===i.value&&selected.has(s.supermarketId)))i.checked=false});stAccessDraw($("st_all").checked,[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value))});
 $("stCancel").onclick=stFormReset;
@@ -1609,7 +1772,7 @@ $("stForm").onsubmit=e=>{e.preventDefault();guard($("stSave"),async()=>{
   const id=$("st_id").value,name=$("st_name").value.trim(),un=normUser($("st_user").value),em=$("st_email").value.trim().toLowerCase(),pw=$("st_pw").value;
   if(!okUser(un))throw new Error(USER_ERR);
   const permissions=[...document.querySelectorAll("#stPermissions input:checked")].map(i=>i.value);
-  const allSupermarkets=$("st_allSupermarkets").checked,supermarkets=allSupermarkets?[]:stSupermarketsSelected();
+  const allSupermarkets=$("st_allSupermarkets").checked,supermarkets=allSupermarkets?[]:[...new Set([...stSupermarketsSelected(),"default"])];
   if(!allSupermarkets&&!supermarkets.length)throw new Error("Select at least one supermarket, or tick All supermarkets.");
   const all=$("st_all").checked,shops=all?[]:[...document.querySelectorAll("#stShops input:checked")].map(i=>i.value);
   const selectedSupermarkets=allSupermarkets?allowedSupermarkets().map(s=>s.id):supermarkets;
@@ -1812,7 +1975,7 @@ async function accountingLoad(){
   $("ac_range").textContent=`${start.toLocaleDateString("en-NG")} to ${new Date(end-1).toLocaleDateString("en-NG")}`;
   $("ac_summary").innerHTML="";$("ac_reports").innerHTML='<p class="empty">Loading accounting data…</p>';
   const supermarkets=allowedSupermarkets();
-  const branchAllowed=id=>!id||isAdmin()||ACC.all||ACC.shops.includes(id);
+  const branchAllowed=(id,supermarketId)=>!id||isAdmin()||ACC.all||supermarketId==="default"||ACC.shops.includes(id);
   try{
     const records=await Promise.all(supermarkets.map(async sm=>{
       const read=name=>getDocs(firestoreQuery(collection(db,name),
@@ -1831,7 +1994,7 @@ async function accountingLoad(){
     };
     records.forEach(({sm,sales,refunds,branches})=>{
       const branchNames=new Map(branches.map(s=>[s.id,s.name]));
-      sales.filter(s=>branchAllowed(s.shopId)).forEach(s=>{
+      sales.filter(s=>branchAllowed(s.shopId,sm.id)).forEach(s=>{
         const value={revenue:Number(s.total)||0,cost:Number(s.costTotal)||0,profit:Number(s.profit)||0};
         total.revenue+=value.revenue;total.cost+=value.cost;total.profit+=value.profit;total.sales++;
         add(maps.supermarket,sm.id,sm.name,"sales",value);
@@ -1839,7 +2002,7 @@ async function accountingLoad(){
         add(maps.branch,`${sm.id}:${branchKey}`,`${sm.name} · ${branchName}`,"sales",value);
         add(maps.person,s.by||"Unknown",s.by||"Unknown","sales",value)
       });
-      refunds.filter(r=>branchAllowed(r.shopId)).forEach(r=>{
+      refunds.filter(r=>branchAllowed(r.shopId,sm.id)).forEach(r=>{
         const value={revenue:-(Number(r.amount)||0),cost:-(Number(r.costBack)||0),profit:-(Number(r.profitLost)||0)};
         total.revenue+=value.revenue;total.cost+=value.cost;total.profit+=value.profit;total.refunds++;
         add(maps.supermarket,sm.id,sm.name,"refunds",value);
@@ -1890,7 +2053,7 @@ function anDraw(S,R,M,days){
   const lb=live(B).filter(b=>b.expiry),ex=lb.filter(b=>daysTo(b)<0),sn=lb.filter(b=>daysTo(b)>=0&&daysTo(b)<=batchWindow(b)),bv=a=>money(a.reduce((s,b)=>s+b.qtyRemaining*(b.unitCost||0),0));
   // weekday revenue, payment mix, categories
   const wd=Array(7).fill(0);S.forEach(x=>{const t=x.at?.toDate();if(t)wd[t.getDay()]+=x.total||0});
-  const cat={};rows.forEach(r=>{const c=cat[r.p.category||"—"]=cat[r.p.category||"—"]||{rev:0,profit:0};c.rev+=r.rev;c.profit+=r.profit});
+  const cat={};rows.forEach(r=>{const category=productCategory(r.p),c=cat[category]=cat[category]||{rev:0,profit:0};c.rev+=r.rev;c.profit+=r.profit});
   const st=(l,v,sub,t="b",c="")=>`<div class="stat ${t} ${c}"><small>${l}</small><b>${v}</b><em>${sub||"&nbsp;"}</em></div>`;
   const pn=(h,body,w)=>`<div class="panel${w?" wide":""}"><h4>${h}</h4>${body||'<p class="empty">Nothing to show.</p>'}</div>`;
   const li=(a,f)=>a.map(f).join("");

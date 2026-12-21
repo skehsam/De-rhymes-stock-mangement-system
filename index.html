@@ -246,22 +246,33 @@
     <section id="expiry"></section>
 
     <section id="settings">
-      <div id="supermarketSettings" hidden>
+      <nav class="settings-tabs" aria-label="Settings sections">
+        <button type="button" class="settings-tab" data-settings-tab="supermarketSettings">Supermarkets</button>
+        <button type="button" class="settings-tab" data-settings-tab="branchSettings" aria-current="page">Branches</button>
+        <button type="button" class="settings-tab" data-settings-tab="receiptSettings">Receipt template</button>
+        <button type="button" class="settings-tab" data-settings-tab="categorySettings">Categories &amp; pricing</button>
+      </nav>
+      <div id="supermarketSettings" class="settings-section" data-settings-panel hidden>
+        <div class="settings-heading"><h3>Supermarkets</h3><p>Create and manage separate supermarket workspaces.</p></div>
         <form id="supermarketForm" class="card grid">
           <label>New supermarket name<input id="supermarketName" required placeholder="e.g. De Rhymes Mart"></label>
           <div class="row"><button class="btn" id="supermarketSave">Add supermarket</button></div>
         </form>
         <div id="supermarketList" class="card tbl"></div>
       </div>
-      <form id="shForm" class="card grid">
-        <input type="hidden" id="sh_id">
-        <label>Branch name<input id="sh_name" required placeholder="e.g. Cosmetics Shop"></label>
-        <div class="sub"><h3>Categories in this branch <small>(only ticked categories show in this branch's products, stock and sales. The same category can be ticked in more than one branch)</small></h3><div id="shCatList" class="chks"></div></div>
-        <div class="row"><button class="btn" id="shSave">Save branch</button><button type="button" id="shReset" class="btn ghost">Clear</button></div>
-      </form>
-      <div id="shList" class="card tbl"></div>
-      <form id="rcForm" class="card grid">
-        <h3 style="grid-column:1/-1">Receipt template <small>(controls what customers see on printed receipts)</small></h3>
+      <div id="branchSettings" class="settings-section" data-settings-panel>
+        <div class="settings-heading"><h3>Branches</h3><p>Set up branch names and choose which categories each branch carries.</p></div>
+        <form id="shForm" class="card grid">
+          <input type="hidden" id="sh_id">
+          <label>Branch name<input id="sh_name" required placeholder="e.g. Cosmetics Shop"></label>
+          <div class="sub"><h3>Categories in this branch <small>(only ticked categories show in this branch's products, stock and sales. The same category can be ticked in more than one branch)</small></h3><div id="shCatList" class="chks"></div></div>
+          <div class="row"><button class="btn" id="shSave">Save branch</button><button type="button" id="shReset" class="btn ghost">Clear</button></div>
+        </form>
+        <div id="shList" class="card tbl"></div>
+      </div>
+      <div id="receiptSettings" class="settings-section" data-settings-panel>
+        <div class="settings-heading"><h3>Receipt template</h3><p>Customize what customers see on printed receipts, with a live sample preview.</p></div>
+        <form id="rcForm" class="card grid">
         <label style="grid-column:1/-1">Template for<select id="rc_shop"></select></label>
         <label>Business name<input id="rc_name" required></label>
         <label>Address<input id="rc_addr"></label>
@@ -280,8 +291,11 @@
         </div>
         <div class="row"><button class="btn" id="rcSave">Save receipt template</button><button type="button" id="rcDef" class="btn ghost">Reset to default</button><button type="button" id="rcDel" class="btn ghost" hidden>Remove this branch's template</button></div>
         <div class="rcprev"><small class="hint">Live preview (sample data)</small><iframe id="rcPrev" title="Receipt preview"></iframe></div>
-      </form>
-      <form id="csForm" class="card grid">
+        </form>
+      </div>
+      <div id="categorySettings" class="settings-section" data-settings-panel>
+        <div class="settings-heading"><h3>Categories and pricing</h3><p>Organize products by category and configure discounts, stock alerts, expiry reminders, and markup rules.</p></div>
+        <form id="csForm" class="card grid">
         <input type="hidden" id="cs_id">
         <label>Category name<input id="cs_name" required></label>
         <div style="grid-column:1/-1;display:grid;gap:6px"><span style="font-weight:500;font-size:13px">Branches <small style="font-weight:400;color:var(--mute)">tick every branch that sells this category</small></span><div id="cs_shops" class="chks"></div></div>
@@ -297,8 +311,9 @@
           <div><button type="button" id="addRule" class="btn ghost sm">+ Add rule</button></div>
         </div>
         <div class="row"><button class="btn" id="csSave">Save category</button><button type="button" id="csReset" class="btn ghost">Clear</button></div>
-      </form>
-      <div id="csList" class="card tbl"></div>
+        </form>
+        <div id="csList" class="card tbl"></div>
+      </div>
     </section>
 
     <section id="accounting">

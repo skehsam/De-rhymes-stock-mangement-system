@@ -13,6 +13,7 @@ service cloud.firestore {
     }
     function hasSupermarketAccess(id) {
       return signedIn() && (isSuper()
+        || id == 'default'
         || ('allSupermarkets' in me() && me().allSupermarkets == true)
         || ('supermarkets' in me() && me().supermarkets is list
           && me().supermarkets.hasAny([id])));
@@ -85,12 +86,12 @@ service cloud.firestore {
       allow update, delete: if isSuper();
     }
     match /heldSales/{id} {
-      allow read: if tenantRead() && resource.data.ownerUid == request.auth.uid;
+      allow read: if isSuper() || (tenantRead() && resource.data.ownerUid == request.auth.uid);
       allow create: if tenantCreate() && hasPermission('sales')
         && request.resource.data.ownerUid == request.auth.uid;
-      allow update: if tenantUpdate() && resource.data.ownerUid == request.auth.uid
-        && request.resource.data.ownerUid == request.auth.uid && hasPermission('sales');
-      allow delete: if tenantRead() && resource.data.ownerUid == request.auth.uid;
+      allow update: if isSuper() || (tenantUpdate() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid && hasPermission('sales'));
+      allow delete: if isSuper() || (tenantRead() && resource.data.ownerUid == request.auth.uid);
     }
     match /categories/{id} {
       allow read: if tenantRead();

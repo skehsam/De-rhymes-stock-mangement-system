@@ -364,3 +364,11 @@ tr:hover td{background:var(--surface-soft)}
   .login .card{padding:22px}
 }
 @media(prefers-reduced-motion:reduce){body,.btn,input,select{transition:none}}
+.settings-tabs{position:sticky;top:0;z-index:3;display:flex;gap:8px;overflow-x:auto;background:var(--bg);padding:8px 0 12px;margin-bottom:16px;border-bottom:1px solid var(--line)}
+.settings-tab{flex:none;white-space:nowrap;padding:9px 14px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink);font:600 13px Inter,system-ui,sans-serif;cursor:pointer}
+.settings-tab:hover{background:var(--surface-soft)}
+.settings-tab.on{background:var(--navy);border-color:var(--navy);color:var(--surface)}
+.settings-section{margin-bottom:28px}
+.settings-heading{margin:0 2px 12px}
+.settings-heading h3{margin:0;font-size:18px;color:var(--ink)}
+.settings-heading p{margin:3px 0 0;color:var(--mute);font-size:13px}
